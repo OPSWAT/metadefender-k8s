@@ -43,6 +43,20 @@ spec:
 {{- end }}
 {{- include "mdcls.tlsValidate" (dict "name" (printf "workers.%s" $wname) "tls" $tls) -}}
 {{- $tlsMounted := and $tls.enabled $tls.secretName -}}
+{{- $tempDir := $w.tempDir | default dict -}}
+{{- if and (or $tempDir.path (not (kindIs "invalid" $w.connectionPerFileService))) (ne $wname "ometascan") }}
+{{- fail (printf "workers.%s: tempDir and connectionPerFileService are only supported for \"ometascan\", not %q" $wname $wname) }}
+{{- end }}
+{{- $connections := $w.connectionPerFileService -}}
+{{- if and (not (kindIs "invalid" $connections)) (not (regexMatch "^([1-9]|[1-3][0-9]|40)$" (toString $connections))) }}
+{{- fail (printf "workers.%s.connectionPerFileService: must be an integer from 1 to 40, got %v" $wname $connections) }}
+{{- end }}
+{{- if gt (len ($tempDir.path | default "")) 67 }}
+{{- fail (printf "workers.%s.tempDir.path: at most 67 characters, got %d" $wname (len $tempDir.path)) }}
+{{- end }}
+{{- if and $tempDir.path (not (hasPrefix "/" $tempDir.path)) }}
+{{- fail (printf "workers.%s.tempDir.path: must be an absolute path, got %q" $wname $tempDir.path) }}
+{{- end }}
 {{- $env := dict
     "WORKER_INSTANCE_PORT"            $w.listenPort
     "WORKER_INSTANCE_LOG_LEVEL"       ($w.logLevel | default "info")
@@ -50,6 +64,12 @@ spec:
     "WORKER_ISOLATE_INSTANCE_TIMEOUT" ($isolate.timeout | default 1600) }}
 {{- if $tls.enabled }}
 {{- $_ := set $env "API_GATEWAY_ENABLE_SSL" true }}
+{{- end }}
+{{- if $tempDir.path }}
+{{- $_ := set $env "WORKER_INSTANCE_TEMP_DIR" $tempDir.path }}
+{{- end }}
+{{- if not (kindIs "invalid" $w.connectionPerFileService) }}
+{{- $_ := set $env "WORKER_INSTANCE_CONNECTION_PER_FILE_SERVICE" $w.connectionPerFileService }}
 {{- end }}
 {{- if $tlsMounted }}
 {{- $_ := set $env "API_GATEWAY_CERTIFICATE_PATH" "/run/secrets/api-gateway.crt" }}
@@ -96,13 +116,17 @@ spec:
           resources:
             {{- toYaml $w.resources | nindent 12 }}
           {{- end }}
-          {{- if or $readOnlyRootFs $tlsMounted }}
+          {{- if or $readOnlyRootFs $tlsMounted $tempDir.path }}
           volumeMounts:
             {{- if $readOnlyRootFs }}
             # Writable mount for a read-only root filesystem: the worker writes
             # everything (config, SLS, logs, deployed instances) under /app/data.
             - name: data
               mountPath: /app/data
+            {{- end }}
+            {{- if $tempDir.path }}
+            - name: instance-temp
+              mountPath: {{ $tempDir.path | quote }}
             {{- end }}
             {{- if $tlsMounted }}
             {{- include "mdcls.tlsVolumeMounts" (dict "mountBase" "/run/secrets/api-gateway") | nindent 12 }}
@@ -115,11 +139,15 @@ spec:
                 name: {{ include "secrets-map-name" $root }}
           env:
             {{- include "render.env" $env | nindent 12 }}
-      {{- if or $readOnlyRootFs $tlsMounted }}
+      {{- if or $readOnlyRootFs $tlsMounted $tempDir.path }}
       volumes:
         {{- if $readOnlyRootFs }}
         - name: data
           emptyDir: {}
+        {{- end }}
+        {{- if $tempDir.path }}
+        - name: instance-temp
+          emptyDir: {{ pick $tempDir "medium" "sizeLimit" | toJson }}
         {{- end }}
         {{- if $tlsMounted }}
         {{- include "mdcls.tlsVolumes" $tls | nindent 8 }}

@@ -1,5 +1,5 @@
 DOCKER_REPO: 'opswat/metadefendercluster-debian'
-MDCLS_VERSION: 2.10.0
+MDCLS_VERSION: 2.11.0
 imagePullPolicy: IfNotPresent
 # imagePullSecrets:
 #   - name: regcred
@@ -133,6 +133,10 @@ file-storage:
 workers:
   ometascan:
     listenPort: 8008
+    # WORKER_INSTANCE_CONNECTION_PER_FILE_SERVICE (1-40); null = MD Core default. ometascan only.
+    connectionPerFileService: null
+    # {path, medium, sizeLimit}: emptyDir at path (absolute, <=67 chars) used as MD Core's temp dir; medium: Memory = RAM disk. ometascan only.
+    tempDir: {}
     probes:
       liveness:
         failureThreshold: 90

@@ -77,8 +77,8 @@ long_description: |
     finish. Lower it only if you accept losing those scans
 
 type: application
-version: 2.10.0
+version: 2.11.0
 # Mirrors the docker-compose stack; defaults target dev/test parity, not production HA.
 # Infrastructure (postgres/redis/rabbitmq) is deployed from the same official
 # images as docker-compose via in-chart templates -- no subchart dependencies.
-appVersion: "2.10.0"
+appVersion: "2.11.0"
