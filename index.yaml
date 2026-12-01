@@ -376,6 +376,18 @@ entries:
     version: 0.0.29
   mdcluster:
   - apiVersion: v2
+    appVersion: 2.11.0
+    created: "2026-12-01T16:25:08.147683191Z"
+    description: MetaDefender Cluster — core services (Control Center, File Storage,
+      Identity Service), worker instances (ometascan, api-gateway, callback-service,
+      download-service) and infrastructure (postgres/redis/rabbitmq).
+    digest: 41f68410079c02922be998ac77bb8f927c73441e72ef2b6cd83b8941d797cd6f
+    name: mdcluster
+    type: application
+    urls:
+    - https://github.com/OPSWAT/metadefender-k8s/releases/download/mdcluster-2.11.0/mdcluster-2.11.0.tgz
+    version: 2.11.0
+  - apiVersion: v2
     appVersion: 2.10.0
     created: "2026-10-13T11:16:46.704076371Z"
     description: MetaDefender Cluster — core services (Control Center, File Storage,
@@ -1508,4 +1520,4 @@ entries:
     urls:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_storage_security-0.0.28/metadefender_storage_security-0.0.28.tgz
     version: 0.0.28
-generated: "2026-11-12T17:29:23.703627458Z"
+generated: "2026-12-01T16:25:08.148097764Z"
