@@ -25,6 +25,36 @@ entries:
     version: 0.0.28
   MetaDefender_ICAP_Server:
   - apiVersion: v2
+    appVersion: 5.16.2
+    created: "2026-12-16T14:00:43.336464675Z"
+    description: 'This is a Helm chart for deploying MetaDefender ICAP Server (https://www.opswat.com/products/metadefender/icap)
+      in a Kubernetes cluster.  Release Notes - Default MD ICAP Server image bumped
+      to 5.16.2 - PostgreSQL image for the in-cluster database and the `check-db-ready`
+      init container bumped from `postgres:16.6` to `postgres:16.16-bookworm` (PostgreSQL
+      16.16 security fixes). Same major version and Debian 12 base, so an upgrade
+      reuses the existing data volume as is - New `licensing_cleanup.enabled` value
+      (default `true`, same behaviour as before). It sets `LICENSING_CLEANUP` in the
+      `mdicapsrv-env` ConfigMap and controls the licensing Secret, the Role and the
+      RoleBinding; `LICENSING_CLEANUP` is no longer in `icap_components.md_icapsrv.env`.
+      With it set to `false` the chart creates no Role or RoleBinding unless `cleanup_db.enabled`
+      is `true` - Default rolling update strategy changed from `maxSurge: 1` / `maxUnavailable:
+      0` to `maxSurge: 0` / `maxUnavailable: 1`, so an upgrade runs no extra pod that
+      would hold one more license activation than `replicas`. Zero-downtime upgrades
+      need at least 2 replicas (a license with at least 2 activations); a deployment
+      with 1 replica has a short outage during an upgrade. Set the previous values
+      back only when the license has a spare activation '
+    digest: 023c010231bb2300755a2fa6fd6060bbc8ee03e8a02645fcc75b4b1c7f1e37ae
+    home: https://docs.opswat.com/mdicap/installation
+    keywords:
+    - mdicapsrv
+    - icap
+    - MetaDefender ICAP Server
+    name: MetaDefender_ICAP_Server
+    type: application
+    urls:
+    - https://github.com/OPSWAT/metadefender-k8s/releases/download/MetaDefender_ICAP_Server-5.16.2/MetaDefender_ICAP_Server-5.16.2.tgz
+    version: 5.16.2
+  - apiVersion: v2
     appVersion: 5.16.1
     created: "2026-11-12T17:29:23.301707798Z"
     description: 'This is a Helm chart for deploying MetaDefender ICAP Server (https://www.opswat.com/products/metadefender/icap)
@@ -448,6 +478,41 @@ entries:
     version: 2.5.1
   metadefender_core:
   - apiVersion: v2
+    appVersion: 5.24.2
+    created: "2026-12-16T14:00:43.63626623Z"
+    description: 'This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core)
+      in a Kubernetes cluster.   Release Notes - Default MD Core image bumped to 5.24.2
+      - exposure.defaults.tls.mode=Passthrough is now rejected by the chart instead
+      of rendering a Gateway the API server refuses at admission; use Terminate or
+      providerManaged - exposure.defaults.tls.mode=providerManaged now renders a valid
+      listener via the new exposure.defaults.tls.options map, which is required for
+      that mode (GKE certificate maps, ACM) - Gateway API values recipes for NGINX
+      Gateway Fabric, Istio, AWS (ALB / AWS Load Balancer Controller), Azure Application
+      Gateway for Containers and GKE Gateway alongside the existing Envoy Gateway
+      one - BREAKING: core_ingress.enabled and core_route.enabled are removed. Nothing
+      is exposed by default (Service only); set exposure.mode to ingress (Ingress
+      from the optional core_ingress block, see mdcore-ingress-contour-values.yml),
+      gateway (Envoy Gateway API: Gateway, HTTPRoute, ClientTrafficPolicy; requires
+      Gateway API CRDs and Envoy Gateway, GatewayClass eg) or route (OpenShift Route
+      from core_route) - statefulset.enabled (default false) runs md-core as a StatefulSet
+      with stable pod names, a headless Service and optional per-replica PVCs (example:
+      mdcore-statefulset-values.yml) - service_type: Headless is a new option for
+      the md-core Service (alongside ClusterIP, NodePort, LoadBalancer) - Default
+      MD Core image bumped to 5.24.0 - K8S DB upgrade initContainer: when UPGRADE_DB=true
+      with remote DB (MDCORE_DB_MODE=4), the chart runs DB upgrade in an initContainer
+      and sets UPGRADE_DB_SKIP on the main md-core container (requires Core 5.23.0+)
+      - Stable instance names for shared-database mode: MD_INSTANCE_SLOTS and the
+      MD_INSTANCE_SLOT_* settings let a restarted pod reclaim its instance name and
+      per-instance settings - Predefined MD Core private database role (mdcore_db_private_user
+      / mdcore_db_private_password, secret mdcore-db-private-cred), required when
+      MD_INSTANCE_SLOTS is set '
+    digest: b397de9d72de216733a78611e680073427d4f1b35ab3004382ea0edd00379280
+    name: metadefender_core
+    type: application
+    urls:
+    - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_core-5.24.2/metadefender_core-5.24.2.tgz
+    version: 5.24.2
+  - apiVersion: v2
     appVersion: 5.24.0
     created: "2026-11-05T14:07:05.677858081Z"
     description: 'This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core)
@@ -824,20 +889,20 @@ entries:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_core-5.8.0/metadefender_core-5.8.0.tgz
     version: 5.8.0
   - apiVersion: v2
-    created: "2024-07-08T14:24:41.341759116Z"
+    created: "2024-07-22T16:47:35.294039413Z"
     description: This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core)
       in a Kubernetes cluster
-    digest: 1352980a41a94a0f74f41ca24eef9b756a7f579df971dcff0f5d94ca0b3274a7
+    digest: c2ac5383e59c29e677f6469dd77bd48d15dc1daba42f530778c369eaf0baa8b3
     name: metadefender_core
     type: application
     urls:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_core-5.8.0-0/metadefender_core-5.8.0-0.tgz
     version: 5.8.0-0
   - apiVersion: v2
-    created: "2024-07-22T16:47:35.294039413Z"
+    created: "2024-07-08T14:24:41.341759116Z"
     description: This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core)
       in a Kubernetes cluster
-    digest: c2ac5383e59c29e677f6469dd77bd48d15dc1daba42f530778c369eaf0baa8b3
+    digest: 1352980a41a94a0f74f41ca24eef9b756a7f579df971dcff0f5d94ca0b3274a7
     name: metadefender_core
     type: application
     urls:
@@ -992,6 +1057,18 @@ entries:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_for_secure_storage-3.3.0-0/metadefender_for_secure_storage-3.3.0-0.tgz
     version: 3.3.0-0
   metadefender_software_supply_chain:
+  - apiVersion: v2
+    appVersion: 4.4.0
+    created: "2026-12-16T14:00:43.991134988Z"
+    description: This is a Helm chart for deploying MetaDefender Software Supply Chain
+      (https://www.opswat.com/products/metadefender/software-supply-chain) in a Kubernetes
+      cluster
+    digest: 318490f2ee5e87c2ff1281a632a24301cceedf1442c676e38704f350187868c3
+    name: metadefender_software_supply_chain
+    type: application
+    urls:
+    - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_software_supply_chain-4.4.0/metadefender_software_supply_chain-4.4.0.tgz
+    version: 4.4.0
   - apiVersion: v2
     appVersion: 4.2.0
     created: "2026-11-05T15:25:01.129656867Z"
@@ -1520,4 +1597,4 @@ entries:
     urls:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_storage_security-0.0.28/metadefender_storage_security-0.0.28.tgz
     version: 0.0.28
-generated: "2026-12-01T16:25:08.148097764Z"
+generated: "2026-12-16T14:00:43.991489339Z"
