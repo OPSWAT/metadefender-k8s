@@ -28,6 +28,8 @@ data:
         index  index.html index.htm;
     }
 
+    {{- include "mdssc.nginxUploadLocations" . | nindent 4 }}
+
     location /api {
         proxy_pass http://api;
     }
@@ -63,6 +65,8 @@ data:
             root   /usr/share/nginx/html;
             index  index.html index.htm;
         }
+
+        {{- include "mdssc.nginxUploadLocations" . | nindent 8 }}
 
         location /api {
             proxy_pass http://api;

@@ -51,6 +51,7 @@ data:
 {{- end }}
   ENABLE_HEALTHCHECK: {{ .Values.healthcheck.enabled | quote }}
   LOG_LEVEL: info
+  LICENSING_CLEANUP: {{ ternary "true" "false" (eq (toString .Values.licensing_cleanup.enabled) "true") | quote }}
   CUSTOM_SECRET: {{ .Values.icap_components.md_icapsrv.custom_secret | quote }}
 # Support customize privavte user
   IGNITION_JSON: |

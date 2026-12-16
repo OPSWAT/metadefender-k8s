@@ -29,6 +29,10 @@ spec:
   {{- end }}
   template:
     metadata:
+      annotations:
+        # LICENSING_CLEANUP reaches the container through envFrom, which is read only at start,
+        # so a change of the flag has to replace the pods.
+        mdicapsrv/licensing-cleanup: {{ ternary "true" "false" (eq (toString $.Values.licensing_cleanup.enabled) "true") | quote }}
       labels:
         app: {{ $component.name | quote }}
         product: icap

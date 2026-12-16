@@ -12,8 +12,29 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: {{ default "core-gateway" $g.name }}
+  {{- /*
+    Gateway.metadata.annotations. Distinct from spec.infrastructure.annotations below: those are
+    stamped onto the infrastructure an implementation generates, while some implementations read
+    their own binding off the Gateway object itself. Azure Application Gateway for Containers is
+    the case that forces this - it attaches a Gateway to an ALB through
+    alb.networking.azure.io/alb-name + alb-namespace (or alb-id for a BYO deployment) and never
+    looks at spec.infrastructure.
+  */}}
+  {{- if $g.annotations }}
+  annotations:
+    {{- toYaml $g.annotations | nindent 4 }}
+  {{- end }}
 spec:
   gatewayClassName: {{ $g.className | quote }}
+  {{- /*
+    Gateway.spec.addresses. Azure AGC "bring your own" names an existing frontend here
+    (type: alb.networking.azure.io/alb-frontend); most implementations assign the address
+    themselves and leave this empty.
+  */}}
+  {{- if $g.addresses }}
+  addresses:
+    {{- toYaml $g.addresses | nindent 4 }}
+  {{- end }}
   {{- if or $infra.annotations $infra.parametersRef }}
   infrastructure:
     {{- if $infra.annotations }}
@@ -26,7 +47,14 @@ spec:
     {{- end }}
   {{- end }}
   listeners:
-  {{- /* Derive listeners: HTTP :80 always; HTTPS :443 when TLS is Terminate/Passthrough/providerManaged */}}
+  {{- /*
+    Derive listeners: HTTP :80 always; HTTPS :443 when tls.mode is Terminate or providerManaged.
+    Both render protocol HTTPS with tls.mode Terminate - they differ only in where the certificate
+    comes from: a Secret this chart references (Terminate) or the Gateway implementation itself
+    (providerManaged, via tls.options). The Gateway API rejects a Terminate listener that carries
+    neither certificateRefs nor options, so mdcore.exposure.validate requires tls.options for
+    providerManaged. tls.mode Passthrough is rejected there too - see the comment on the check.
+  */}}
   - name: http
     protocol: HTTP
     port: 80
@@ -40,10 +68,6 @@ spec:
     allowedRoutes:
       namespaces:
         from: Same
-    {{- if eq $tlsMode "Passthrough" }}
-    tls:
-      mode: Passthrough
-    {{- else }}
     tls:
       mode: Terminate
       {{- if ne $tlsMode "providerManaged" }}
@@ -54,7 +78,12 @@ spec:
         namespace: {{ $tls.secretNamespace | quote }}
         {{- end }}
       {{- end }}
-    {{- end }}
+      {{- if $tls.options }}
+      options:
+        {{- range $k, $v := $tls.options }}
+        {{ $k | quote }}: {{ $v | quote }}
+        {{- end }}
+      {{- end }}
   {{- end }}
 {{- end }}
 {{- end }}

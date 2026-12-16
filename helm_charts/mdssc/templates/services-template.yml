@@ -31,6 +31,22 @@ spec:
       app: {{ $component.name | quote }}
 status:
   loadBalancer: {}
+{{- range $alias := $component.service_aliases }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $alias | quote }}
+spec:
+  ports:
+  {{- range $component.ports }}
+    - name: {{ .port | quote }}
+      port: {{ .port }}
+      targetPort: {{ .port }}
+  {{- end }}
+  selector:
+      app: {{ $component.name | quote }}
+{{- end }}
 {{ end }}
 
 {{ end }}

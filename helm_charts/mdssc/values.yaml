@@ -1,6 +1,13 @@
 # Generate secrets for MDSS database username, password, postgres user and password
 mdssc_generate_secrets: true
 mdssc_secret_env_name: mdssc-postgres-cred  # Name of the secret containing database credentials
+
+# OLMS token for on-prem volume licensing, rendered into the secret above so it never
+# reaches a ConfigMap. It is the JWT from the token's "View token" action in the OLMS
+# console, not the token ID shown in the Token Management list.
+# With mdssc_generate_secrets false the secret is not rendered, so add the OLMS_TOKEN key
+# to your own secret instead; every pod reads that secret with envFrom.
+OLMS_TOKEN: ""
 MDSSC_DB_USER: mdssc                  # PostgreSQL database username 
 MDSSC_DB_PASSWORD: null              # PostgreSQL database password, if not set it will be randomly generated
 MDSSC_DB_HOST: postgres-mdssc       # Hostname / entrypoint of the database, this value should be changed any if using an external database service
@@ -15,15 +22,6 @@ POSTGRESQL_URL: "Host=<MDSSC_DB_HOST>;Port=<MDSSC_DB_PORT>;Username=<MDSSC_DB_US
 mdssc-common-environment:
 
   ARCHIVE_PERFORMANCE_MODE: "true"
-  
-  DISCOVERY_STRATEGY: "ImageArchiveDiscovery"
-  BITBUCKET_DISCOVERY_STRATEGY: "ArchiveExtractionDiscovery"
-  BITBUCKET_RATE_LIMIT_RETRY_WAIT_MINUTES: "15"
-
-  GITLAB_DISCOVERY_STRATEGY: "ArchiveExtractionDiscovery"
-  SVN_DISCOVERY_STRATEGY: "RegularDiscovery"
-  CONTAINER_DISCOVERY_STRATEGY: "ArchiveExtractionDiscovery"
-  GITLAB_RATE_LIMIT_RETRY_WAIT_MINUTES: "5"
 
   MDSSC_GRPC_PORT: "5051"
 
@@ -53,19 +51,21 @@ mdssc-common-environment:
   DIRECT_FILE_UPLOAD_SIZE_MB: "2048"
   DIRECT_FILE_UPLOAD_COUNT_LIMIT: "10000"
   DIRECT_FILE_BUFFER_SIZE_KB: "128"
-  # Number of seconds after an archive is placed in (/tmp) before it becomes eligible for deletion (ArchiveExtraction discovery)
-  SCAN_TMP_ARCHIVE_RETENTION_SECONDS: "3600"
   # Enables/disables copying the entire Git commit history when performing cross-domain operations
   CROSS_DOMAIN_COPY_ENTIRE_GIT_COMMIT_HISTORY: "true"
 
-  SCAN_WAITS_FOR_EXTERNAL_PROCESSING: "true"
   SCAN_WAITS_FOR_ARCHIVE_COMPLETION: "true"
   MDSSC_INCLUDE_DIRECT_SCANS_IN_VIEWS: "true"
   STORE_ARCHIVE_SCAN_RESULTS: "true"
 
-  # Container scans: guardrails on the per-layer staging temp folder so low disk can't deadlock discovery
-  MDSSC_CONTAINER_TMP_MIN_FREE_MB: "2048"
-  MDSSC_CONTAINER_TMP_WAIT_MAX_MINUTES: "1440"
+  # Disk-space guardrails and scan admission
+  MDSSC_TMP_MIN_FREE_MB: "2048"
+  MDSSC_TMP_WAIT_MAX_MINUTES: "1440"
+  MDSSC_TMP_GROW_WAIT_MAX_MINUTES: "5"
+  MDSSC_UNKNOWN_SIZE_DOWNLOAD_RESERVE_MB: "1024"
+  MDSSC_ADMISSION_MAX_MESSAGE_HOLD_MINUTES: "15"
+  MDSSC_SCAN_ADMISSION_WAIT_MAX_HOURS: "24"
+  MDSSC_MIGRATE_LEGACY_SCANS: "false"
 
   # Repository archive limits. Sizes accept a KB/MB/GB/TB suffix (base 2); a bare number is bytes.
   MDSSC_ARCHIVE_MAX_DOWNLOAD_SIZE: "5GB"
@@ -108,16 +108,33 @@ mdssc-common-environment:
 
   NGINX_TIMEOUT: "300"
   BACKUPS_TO_KEEP: "3"
+  PLATFORM_DEPLOYMENT_TYPE: "on_premises"
+  LICENSE_ACCEPTED_PRODUCT_IDS: "MDSSC"
+  OPSWAT_SSO_DEPLOYMENTS_CLAIM_TYPE: "custom:MDSSC_deployments"
+  MD_CORE_USER_AGENT: "mdssc"
+  PRODUCT_SENDER_ADDRESS: "mdssc@opswat.com"
+  GUARDRAILS_PAUSE_TARGET_SERVICE_IDS: "7,1"
   LICENSINGSERVICE_HOST: "licensingservice"
   LICENSINGSERVICE_URL: "http://licensingservice"
+
+  # OLMS on-prem volume licensing. Set OLMS_HOST_URL here and the token in OLMS_TOKEN
+  # at the top level, which renders into the env secret. Both must be set to license the
+  # deployment from an on-prem OPSWAT License Manager Service instead of
+  # activation.dl.opswat.com. Leave them blank to keep key activation unchanged.
+  # The socket port is the one the OLMS org exposes, not always the 3316 default.
+  OLMS_HOST_URL: ""
+  OLMS_SOCKET_PORT: "3316"
+  OLMS_RULE: ""
+  OLMS_COMMENT: ""
+  OLMS_CONNECTION_TYPE: ""
   LICENSINGSERVICE_PORT: "5000"
   IDENTITY_SERVICE_URL: "http://identityservice"
   IDENTITY_SERVICE_PORT: "7001"
   SMBSERVICE_URL: "http://smbservice"
   SMBSERVICE_PORT: "5002"
   
-  CODE_VERSION: "3b4e64896a8b1e602a09c2c0e9f60f0a2638bc71"
-  BUILD_VERSION: "4.2.0.0"
+  CODE_VERSION: "f943668b15cb3c6d969471cb890ad71a1e6cb9a4"
+  BUILD_VERSION: "4.4.0.0"
 
   # OPSWAT OTLP telemetry target (matches the shipped release default). Blank both to disable export.
   OPTEL_OPSWAT_COLLECTOR_ENDPOINT: "https://mdssc-telemetry.metadefender.com:4317"
@@ -126,9 +143,26 @@ mdssc-common-environment:
   # This can be modified in order to define how many messages can be sent to rabbitmq in parallel.
   RABBITMQ_SCANNING_PREFETCH_COUNT: "20"
 
+  ARCHIVE_HANDOFF_BATCH_SIZE: "20"
+  SCANNING_RETRY_COUNT: "3"
+  SCAN_INSTANCE_QUEUE_THRESHOLD: "400"
+  SCAN_STUCK_WHILE_IDLE_TIMEOUT_HOURS: "1"
+  REQUEUE_RETRY_COUNT: "6"
+  REQUEUE_TIME_PER_RETRY_SECONDS: "5"
+  PROCESSES_POLLING_INTERVAL: "10"
+  THROTTLE_QUEUE_INTERROGATION_INTERVAL_SECONDS: "30"
+  READYZ_CACHE_JOB_SECONDS: "5"
+  GRPC_CLIENT_POOLED_CONNECTION_LIFETIME_MINUTES: "5"
+  GRPC_BATCH_TIMEOUT_MINUTES: "30"
+  SERILOG_BATCH_POSTING_LIMIT: "100"
+  RESERVED_FOR_SETTINGS: "52428800"
+  MAXIMUM_FILES_PDF_REPORT: "10000"
+  LOG_CREATION_OF_TEMP_FILES: "0"
+  TOKEN_COOKIE_PREFIX: ""
+
   HTTPS_ACTIVE: "no"
-  BRANCH: "platform-2.5.2"          # Set Platform version (image tag)
-  MDSSC_BRANCH: "4.2.0"          # Set MDSSC version (image tag)
+  BRANCH: "2.7.2-mdssc"        # Set Platform version (image tag)
+  MDSSC_BRANCH: "4.4.0"          # Set MDSSC version (image tag)
 
   # These variables can be changed to reveal debug information in the application
   LOG_LEVEL: "4"
@@ -170,9 +204,6 @@ mdssc-common-environment:
 
   # This variable is used to define how much time should pass until we can discover a file that has failed previously, after 24 hours it shall be discovered again.
   DISCOVERY_SERVICE_REPROCESSING_FAILED_TIME_HOURS: "24"
-
-  # This variable is used to define how much time should pass until a stuck file's state is set to failed
-  MARK_STUCK_FILE_AS_FAILED_HOURS: "24"
 
   CACHE_SERVICE_URI: "redis:6379"
   ### Deprecated
@@ -265,6 +296,10 @@ mdssc_ingress:
   enabled: false                        # Enable or disable the ingress creation      
   class: public                         # Sets the ingress class, it can be "public" or "nginx" or some other value depending on the ingress controller in the cluster
 
+# nginx settings for the frontend
+mdssc_nginx:
+  cross_domain_stream_max_body_size: "10240M"   # Upload limit for cross-domain file streams. File uploads use DIRECT_FILE_UPLOAD_SIZE_MB
+
 # Auto onboarding settings
 auto_onboarding: false                  # If set to true, it will deploy a container that will do the initial setup automatically if correct values are provided
 mdssc_import_config: null                # Content of config file to be imported by the onboarding container
@@ -294,7 +329,7 @@ mdsscHostAliases:                              # Custom hosts entries
 mdssc_components:
   postgres-mdssc:
     name: postgres-mdssc
-    image: postgres:17
+    image: postgres:17.12
     ports:
       - port: 5432
     persistentDir: /var/lib/postgresql/data 
@@ -321,6 +356,9 @@ mdssc_components:
   rabbitmq:
     name: rabbitmq
     image: rabbitmq:4.1.2-management-alpine
+    restart_on_upgrade: true
+    strategy:
+      type: Recreate
     ports:
       - port: 5672
       - port: 15672
@@ -348,32 +386,6 @@ mdssc_components:
     resources:
       requests:
         memory: "0.125Gi"
-        cpu: "0.100"
-
-  licensingservice:
-    name: licensingservice
-    custom_repo: true
-    image: mdcloudservices_licensing
-    ports:
-      - port: 5000
-    extra_labels:
-      aws-type: fargate
-    resources:
-      requests:
-        memory: "0.125Gi"
-        cpu: "0.010"
-
-  identityservice:
-    name: identityservice
-    custom_repo: true
-    image: mdcloudservices_identityservice
-    ports:
-      - port: 7001
-    extra_labels:
-      aws-type: fargate
-    resources:
-      requests:
-        memory: "0.25Gi"
         cpu: "0.100"
 
   # ======================================= MDSSC MODULE ================================================ # 
@@ -457,17 +469,6 @@ mdssc_components:
         requests:
           memory: "0.125Gi"
           cpu: "0.010"
-  notifications:
-      name: notifications
-      is_mdssc: true
-      custom_repo: true
-      image: "mdssc_notifications"
-      extra_labels:
-        aws-type: fargate
-      resources:
-        requests:
-          memory: "0.125Gi"
-          cpu: "0.010"
   processing:
       name: processing
       is_mdssc: true
@@ -481,16 +482,20 @@ mdssc_components:
           cpu: "0.010"
 
   # ======================================= MDSS PLATFORM MODULE ================================================ #
-  # As of platform-2.5 the individual platform services are consolidated into two bundled images:
-  #   md-platform     -> job-dispatcher, logging, scanning, notification
-  #   common-services -> discovery, remediations, storages, workflowmanager
-  # licensingservice and identityservice remain separate (defined above).
-  # All four platform images share the BRANCH tag.
+  # As of platform-2.7 one bundled image runs job-dispatcher, logging, scanning, notification,
+  # licensing and identity. service_aliases expose it under the licensingservice and identityservice names.
 
   md-platform:
     name: md-platform
     custom_repo: true
-    image: mdcloudservices_mdplatform
+    image: mdp_platform
+    digest: "sha256:e410b53bcb80f817e4f546525b7deab77a5d0c70a82648c7350e66cc6bf96cb6"
+    ports:
+      - port: 5000
+      - port: 7001
+    service_aliases:
+      - licensingservice
+      - identityservice
     extra_labels:
       aws-type: fargate
     resources:
@@ -498,13 +503,14 @@ mdssc_components:
         memory: "2Gi"
         cpu: "1.500"
 
-  common-services:
-    name: common-services
+  configurationservice:
+    name: configurationservice
     custom_repo: true
-    image: mdcloudservices_commonservices
+    image: mdp_configuration
+    digest: "sha256:1623a35892c354dc3510de4d9c483b1bfb54aa00db2454946f6a281589011ada"
     extra_labels:
       aws-type: fargate
     resources:
       requests:
-        memory: "1.5Gi"
-        cpu: "1.500"
+        memory: "0.25Gi"
+        cpu: "0.050"

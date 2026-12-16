@@ -1,0 +1,35 @@
+{{- /*
+PodDisruptionBudget for every multi-replica MD Core workload (voluntary disruptions: node drain, cluster upgrade,
+autoscaler scale-down). Not rendered for a single replica, so a drain is never blocked.
+Effective replicas = component replicas, or keda.minReplicas when KEDA scales that workload.
+*/ -}}
+{{- if .Values.pdb.enabled }}
+{{- range $component_name, $component := .Values.core_components }}
+{{- if not $component.is_db }}
+{{- $replicas := int ($component.replicas | default 1) }}
+{{- if and $.Values.keda.enabled (eq $component.name ($.Values.keda.deployment | default "md-core")) }}
+{{- $replicas = max $replicas (int ($.Values.keda.minReplicas | default 1)) }}
+{{- end }}
+{{- if gt $replicas 1 }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ printf "%s-pdb" $component.name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+  labels:
+    app: {{ $component.name | quote }}
+    product: mdcore
+spec:
+  {{- if not (kindIs "invalid" $.Values.pdb.minAvailable) }}
+  minAvailable: {{ $.Values.pdb.minAvailable }}
+  {{- else }}
+  maxUnavailable: {{ $.Values.pdb.maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ $component.name | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}

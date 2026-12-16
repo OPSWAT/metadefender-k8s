@@ -1,8 +1,8 @@
 apiVersion: v2
 name: MetaDefender_ICAP_Server
 type: application
-version: 5.16.1
-appVersion: 5.16.1
+version: 5.16.2
+appVersion: 5.16.2
 home: https://docs.opswat.com/mdicap/installation
 keywords:
   - mdicapsrv
@@ -12,13 +12,10 @@ description: |
   This is a Helm chart for deploying MetaDefender ICAP Server (https://www.opswat.com/products/metadefender/icap) in a Kubernetes cluster.
 
   Release Notes
-  - Default MD ICAP Server image bumped to 5.16.1-2 (5.16.1 with fewer image CVEs: Debian packages installed without Recommends, Rocky Kubernetes client on Python 3.12)
-  - `cleanup_db` no longer treats running MD ICAP Server instances as inactive: an instance is running while its pod exists, and its partitions and storage are removed only after its pod has been gone for `cleanup_db.range` minutes (default 120)
-  - `cleanup_db` keeps the database by default; set `cleanup_db.drop_empty_database: true` to drop it once every instance is cleaned and no session is connected
-  - The `cleanup_db` CronJob runs as non-root with the MD ICAP Server service account, and mounts storage only when `cleanup_db.storage.claimName` is set
-  - `cleanup_db` mounts its own short-lived service account token (10 minutes), so it also works when the service account sets `automountServiceAccountToken: false`
-  - `cleanup_db` handles only this release's database: `db_name` in shared mode, or in standalone mode with `CUSTOMIZE_DB_NAME=true`. `DB_MODE`, `MDICAPSRV_DB_NAME` and `CUSTOMIZE_DB_NAME` set in `icap_components.md_icapsrv.env` (as a value, `configMapKeyRef` or `secretKeyRef`) reach the job too
-  - `cleanup_db` skips instances whose pod is shutting down, and installs `psycopg2-binary` only when `cleanup_db.image` does not have `psycopg2` already, so an image with it works without Internet access
+  - Default MD ICAP Server image bumped to 5.16.2
+  - PostgreSQL image for the in-cluster database and the `check-db-ready` init container bumped from `postgres:16.6` to `postgres:16.16-bookworm` (PostgreSQL 16.16 security fixes). Same major version and Debian 12 base, so an upgrade reuses the existing data volume as is
+  - New `licensing_cleanup.enabled` value (default `true`, same behaviour as before). It sets `LICENSING_CLEANUP` in the `mdicapsrv-env` ConfigMap and controls the licensing Secret, the Role and the RoleBinding; `LICENSING_CLEANUP` is no longer in `icap_components.md_icapsrv.env`. With it set to `false` the chart creates no Role or RoleBinding unless `cleanup_db.enabled` is `true`
+  - Default rolling update strategy changed from `maxSurge: 1` / `maxUnavailable: 0` to `maxSurge: 0` / `maxUnavailable: 1`, so an upgrade runs no extra pod that would hold one more license activation than `replicas`. Zero-downtime upgrades need at least 2 replicas (a license with at least 2 activations); a deployment with 1 replica has a short outage during an upgrade. Set the previous values back only when the license has a spare activation
 long_description: |
   This chart can deploy the following depending on the provided values:
   - One or more MD ICAP Server instances 

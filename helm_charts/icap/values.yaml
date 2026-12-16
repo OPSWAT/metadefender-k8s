@@ -69,7 +69,7 @@ icap_ingress:
 postgres_mdicapsrv:
   enabled: true
   name: postgres-mdicapsrv
-  image: postgres:16.6
+  image: postgres:16.16-bookworm
   env:
     - name: POSTGRES_PASSWORD
       valueFrom:
@@ -135,7 +135,8 @@ env:
 
 icap_container_persistent: false     # To enable for mounting icap path /opt/mdicapsrv/icap_data/var/lib/mdicapsrv using below storage_configs pvc
 
-# Example using a PVC with dynamic provisioning from an existing storage class for postgres_mdicapsrv container
+# PVC for the bundled PostgreSQL (postgres_mdicapsrv). While disabled, the database is lost when the PostgreSQL pod is recreated.
+# Set storageClassName to an existing StorageClass. See "Storage and stateless design" in the README.
 storage_configs:                       
   enabled: false
   accessModes:
@@ -162,6 +163,15 @@ extra_storage_configs:              # Example for creating PVC for ICAP containe
 
 # Enable feature health check
 healthcheck:
+  enabled: true
+# Licensing cleanup (activation-key licensing only, not OLMS). Each MD ICAP Server pod records its
+# license deployment ID in the icap_components.md_icapsrv.custom_secret Secret and removes it when it
+# deactivates on shutdown. A starting pod deactivates the IDs left by pods that died without
+# deactivating (OOM kill, node loss), so their activations are returned to the license.
+# When enabled the chart sets LICENSING_CLEANUP=true in the mdicapsrv-env ConfigMap and creates the
+# custom_secret Secret, plus the Role and RoleBinding that let the MD ICAP Server service account
+# list the pods and read/patch that Secret.
+licensing_cleanup:
   enabled: true
 # The feature to support cleanup database of the instance in-active.
 # The job handles only this release's database (db_name in shared mode, or in standalone mode with
@@ -201,7 +211,7 @@ icap_components:
   # Init container to check database system is ready to accept connections
     initContainers:
       - name: check-db-ready
-        image: postgres:16.6
+        image: postgres:16.16-bookworm
         envFrom:
           - configMapRef:
               name: mdicapsrv-env
@@ -225,7 +235,7 @@ icap_components:
     name: md-icapsrv
     custom_repo: true
     # Overrides the default docker image for the MD ICAP Server service, this value can be changed if you want to set a different version of MD ICAP Server
-    image: metadefendericapsrv-debian:5.16.1-2
+    image: metadefendericapsrv-debian:5.16.2
     # Warning: When to use this feature!
     # Sets the number of replicas if you want to have multiple MD ICAP Server instances
     replicas: 1
@@ -264,8 +274,6 @@ icap_components:
           secretKeyRef:
             name: mdicapsrv-postgres-cred
             key: password
-      - name: LICENSING_CLEANUP
-        value: "true"
       - name: MY_POD_NAMESPACE
         valueFrom:
           fieldRef:
@@ -401,11 +409,18 @@ icap_components:
       periodSeconds: 3
       timeoutSeconds: 3
       failureThreshold: 6
+    # Each MD ICAP Server pod uses one license activation, and a pod releases it only when it stops.
+    # A surge pod (maxSurge > 0) would need an activation beyond `replicas`, so the default replaces
+    # pods without an extra pod: one old pod is stopped and releases its activation while its
+    # replacement starts. Kubernetes does not wait for the old pod to finish, so the new pod can
+    # try to activate first; it retries for about 30 seconds.
+    # Zero-downtime upgrades therefore need replicas >= 2 (a license with at least 2 activations).
+    # With a spare activation you can use maxSurge: 1 / maxUnavailable: 0 instead.
     strategy:
       type: RollingUpdate
       rollingUpdate:
-        maxSurge: 1        # Allow 1 extra pod to start before the old one is terminated
-        maxUnavailable: 0  # No pod may be unavailable during the rollout (zero-downtime)
+        maxSurge: 0        # No extra pod, so no extra license activation is held during the rollout
+        maxUnavailable: 1  # Replace one pod at a time
 
   ## Autoscaling parameters
   ## @param autoscaling.enabled create an Horizontal Pod Autoscaler

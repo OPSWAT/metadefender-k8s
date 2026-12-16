@@ -1,18 +1,24 @@
+{{- $licensingCleanup := eq (toString .Values.licensing_cleanup.enabled) "true" }}
+{{- if or $licensingCleanup .Values.cleanup_db.enabled }}
 kind: Role
 apiVersion: rbac.authorization.k8s.io/v1
 metadata:
   name: mdicapsrv-worker-role
 rules:
-# Licensing cleanup (LICENSING_CLEANUP) reads the MD ICAP Server pods and
-# records/removes license deployment IDs in the custom_secret. Other chart
-# secrets reach the pods as secretKeyRef env vars, which need no RBAC.
+# Licensing cleanup (licensing_cleanup.enabled) and the cleanup_db CronJob both
+# list the MD ICAP Server pods to tell which instances still run.
 - apiGroups: [""] # "" indicates the core API group
   resources: ["pods"]
   verbs: ["get", "list"]
+{{- if $licensingCleanup }}
 {{- with .Values.icap_components.md_icapsrv.custom_secret }}
+# Licensing cleanup records/removes license deployment IDs in the custom_secret.
+# Other chart secrets reach the pods as secretKeyRef env vars, which need no RBAC.
 - apiGroups: [""]
   resources: ["secrets"]
   resourceNames:
     - {{ . | quote }}
   verbs: ["get", "patch"]
+{{- end }}
+{{- end }}
 {{- end }}

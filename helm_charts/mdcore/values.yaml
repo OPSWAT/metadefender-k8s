@@ -181,6 +181,15 @@ exposure:
     gatewayName: ""                 # shared: existing Gateway name (required when gateway.mode=shared)
     gatewayNamespace: ""            # shared: Gateway namespace (empty = release namespace)
     sectionName: ""                 # optional Listener name for HTTPRoute parentRefs
+    annotations: {}                 # Gateway.metadata.annotations (implementation-specific).
+                                    # Azure AGC binds the Gateway to its Application Gateway for
+                                    # Containers resource here, not via infrastructure:
+                                    #   alb.networking.azure.io/alb-name: <ApplicationLoadBalancer>
+                                    #   alb.networking.azure.io/alb-namespace: <its namespace>
+    addresses: []                   # Gateway.spec.addresses (raw list). Azure AGC "bring your own"
+                                    # names an existing frontend:
+                                    #   - type: alb.networking.azure.io/alb-frontend
+                                    #     value: <frontend name>
     infrastructure:
       annotations: {}               # Gateway.spec.infrastructure.annotations (implementation-specific)
       parametersRef: null           # optional LocalObjectReference-style parametersRef (raw object)
@@ -190,9 +199,14 @@ exposure:
     service: md-core                # default backend Service name
     port: 8008                      # default backend Service port
     tls:
-      mode: None                    # Terminate | Passthrough | providerManaged | None
+      mode: None                    # None (HTTP only) | Terminate | providerManaged. Passthrough is rejected:
+                                    # it needs a TLSRoute (experimental channel) and MD Core cannot terminate TLS.
       secret: mdcore-tls            # TLS Secret name when tls.mode=Terminate
       secretNamespace: ""           # cross-namespace Secret namespace (operator must apply ReferenceGrant; see README)
+      options: {}                   # listener tls.options (string->string), implementation-specific.
+                                    # REQUIRED when tls.mode=providerManaged - it is what names the
+                                    # provider's certificate, e.g. on a GKE regional Gateway
+                                    # networking.gke.io/cert-manager-certs: mdcore-cert
   routes: []                        # optional explicit routes; empty → one PathPrefix / route from defaults
   extraPolicies:                    # list of complete API objects, each emitted as its own document (Envoy/Istio/GKE/…); not a YAML string
     # Envoy drops request headers containing underscores by default, which MD Core relies on
@@ -271,6 +285,14 @@ env:                                                            # Set additional
   MDCORE_CONFIG_IMPORT_PASSWORD: ""   # Password protecting the config .zip (leave empty if the package is not encrypted)
   MDCORE_IMPORT_FORCE_UPDATE_YARA: "" # Set to "true" to force-update YARA rules on import (leave empty to keep the default behavior)
 
+# PodDisruptionBudget for md-core. Rendered only when md-core runs more than 1 replica (replicas > 1, or keda.minReplicas > 1
+# with KEDA enabled), so a single-replica install is never blocked from draining. The database is never covered.
+# Set minAvailable OR maxUnavailable (integer or percentage); if minAvailable is set it takes precedence.
+pdb:
+  enabled: true
+  maxUnavailable: 1
+  minAvailable: null
+
 # KEDA autoscaling for the md-core Deployment based on MD Core scan slot usage.
 # Requires KEDA to be installed in the cluster. Reference: https://keda.sh/
 # Each scaled pod consumes one MD Core license activation. Ensure your license has enough activations for `keda.maxReplicas`.
@@ -328,7 +350,7 @@ core_components:
 
   md-core:
     name: md-core
-    image: opswat/metadefendercore-debian:5.24.0        # Overrides the default docker image for the MD Core service, this value can be changed if you want to set a different version of MD Core
+    image: opswat/metadefendercore-debian:5.24.2        # Overrides the default docker image for the MD Core service, this value can be changed if you want to set a different version of MD Core
     replicas: 1                                         # Sets the number of replicas if you want to have multiple MD Core instances
     env:
       - name: MD_USER
@@ -428,7 +450,7 @@ core_components:
         maxSurge: 0
     initContainers:
       - name: check-db-ready
-        image: opswat/metadefendercore-debian:5.24.0
+        image: opswat/metadefendercore-debian:5.24.2
         imagePullPolicy: IfNotPresent
         envFrom:
           - configMapRef:

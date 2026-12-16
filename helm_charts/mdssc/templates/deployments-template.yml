@@ -24,6 +24,10 @@ spec:
   {{- end }}
   template:
     metadata:
+      {{- if $component.restart_on_upgrade }}
+      annotations:
+        mdssc/chart-version: {{ $.Chart.Version | quote }}
+      {{- end }}
       labels:
         app: {{ $component.name | quote }}
         product: mdssc
@@ -38,7 +42,9 @@ spec:
             - secretRef:
                 name: {{ $.Values.mdssc_secret_env_name | quote }}
           {{ if $component.custom_repo -}}
-            {{ if $component.tag -}}
+            {{ if $component.digest -}}
+          image: {{ printf "%s/%s@%s" $.Values.mdssc_docker_repo $component.image $component.digest | quote }}
+            {{ else if $component.tag -}}
           image: {{ printf "%s/%s:%s" $.Values.mdssc_docker_repo $component.image (tpl ($component.tag | toString) $) | quote }}
             {{ else if eq $component.is_mdssc true -}}
           image: {{ printf "%s/%s:%s" $.Values.mdssc_docker_repo $component.image (index $.Values "mdssc-common-environment").MDSSC_BRANCH | quote }}

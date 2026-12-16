@@ -4,6 +4,10 @@ description: |
   This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core) in a Kubernetes cluster. 
 
   Release Notes
+  - Default MD Core image bumped to 5.24.2
+  - exposure.defaults.tls.mode=Passthrough is now rejected by the chart instead of rendering a Gateway the API server refuses at admission; use Terminate or providerManaged
+  - exposure.defaults.tls.mode=providerManaged now renders a valid listener via the new exposure.defaults.tls.options map, which is required for that mode (GKE certificate maps, ACM)
+  - Gateway API values recipes for NGINX Gateway Fabric, Istio, AWS (ALB / AWS Load Balancer Controller), Azure Application Gateway for Containers and GKE Gateway alongside the existing Envoy Gateway one
   - BREAKING: core_ingress.enabled and core_route.enabled are removed. Nothing is exposed by default (Service only); set exposure.mode to ingress (Ingress from the optional core_ingress block, see mdcore-ingress-contour-values.yml), gateway (Envoy Gateway API: Gateway, HTTPRoute, ClientTrafficPolicy; requires Gateway API CRDs and Envoy Gateway, GatewayClass eg) or route (OpenShift Route from core_route)
   - statefulset.enabled (default false) runs md-core as a StatefulSet with stable pod names, a headless Service and optional per-replica PVCs (example: mdcore-statefulset-values.yml)
   - service_type: Headless is a new option for the md-core Service (alongside ClusterIP, NodePort, LoadBalancer)
@@ -52,5 +56,5 @@ long_description: |
   
 type: application
 
-version: 5.24.0
-appVersion: 5.24.0
+version: 5.24.2
+appVersion: 5.24.2
