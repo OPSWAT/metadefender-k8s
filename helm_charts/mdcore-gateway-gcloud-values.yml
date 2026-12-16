@@ -1,0 +1,283 @@
+## Example: MD Core behind a GKE Gateway - the Google Cloud Application Load Balancer driven
+## through the Gateway API by the GKE Gateway controller - dedicated Gateway.
+##
+## Validated on GKE 1.36.4-gke.2377000 (us-central1-a, Regular channel) with the GKE-managed
+## Gateway API (bundle v1.6.0, standard channel) and MD Core 5.24.0: MD Core served through a
+## global external Application Load Balancer over HTTP and HTTPS with no Ingress object present,
+## 23/23 end-to-end checks including an EICAR scan returning Infected.
+## See the "Google Cloud (GKE Gateway)" part of the Gateway API section in mdcore-README.md.
+##
+## GKE's Gateway controller is built into the cluster - there is nothing to install, no controller
+## Deployment and no Helm repo. It is turned on per cluster with --gateway-api=standard, which
+## also installs a GKE-MANAGED copy of the upstream Gateway API CRDs. Do NOT apply
+## standard-install.yaml by hand: it collides with the managed copy, the same way it does on AKS,
+## and the inverse of the Envoy Gateway / NGINX Gateway Fabric recipes where you must install the
+## CRDs yourself.
+##
+## Prerequisites:
+##
+##   # 1. A VPC-native (IP-alias) cluster with the Gateway API turned on. VPC-native is required:
+##   #    the load balancer talks to Pod IPs through NEGs, which alias IPs make possible.
+##   gcloud container clusters create <CLUSTER> \
+##     --zone <ZONE> --release-channel regular \
+##     --gateway-api=standard --enable-ip-alias
+##
+##   # ...or on an existing cluster:
+##   gcloud container clusters update <CLUSTER> --zone <ZONE> --gateway-api=standard
+##
+##   # 2. Wait for the GatewayClasses. They are created asynchronously AFTER the cluster reports
+##   #    RUNNING - about four minutes on a fresh cluster - and `kubectl get gatewayclass` prints
+##   #    "No resources found" until then. A Gateway applied in that window is simply not reconciled.
+##   kubectl get gatewayclass
+##   # NAME                               CONTROLLER                  ACCEPTED
+##   # gke-l7-global-external-managed     networking.gke.io/gateway   True
+##   # gke-l7-regional-external-managed   networking.gke.io/gateway   True
+##   # gke-l7-rilb                        networking.gke.io/gateway   True
+##   # gke-l7-gxlb                        networking.gke.io/gateway   True
+##
+##   # 3. ONLY for the regional/internal classes (gke-l7-regional-external-managed, gke-l7-rilb):
+##   #    a proxy-only subnet in the region. The global class used below does not need one.
+##   gcloud compute networks subnets create proxy-only-<REGION> \
+##     --purpose=REGIONAL_MANAGED_PROXY --role=ACTIVE \
+##     --region=<REGION> --network=<VPC> --range=10.129.0.0/23
+##
+##   # 4. Nodes with a big enough boot disk. This is not a Gateway requirement, but it is the
+##   #    first thing that goes wrong on GKE: md-core requests 60Gi of ephemeral-storage, and GKE
+##   #    reserves over half of a node's boot disk, so the default 100 GB node does NOT fit it.
+##   #    Measured on e2-standard-8 / pd-balanced:
+##   #        100 GB disk -> ~43.8 GiB allocatable ephemeral-storage  (pod stays Pending)
+##   #        200 GB disk -> ~97.4 GiB allocatable ephemeral-storage  (fits)
+##   #    The symptom is a Pending pod with
+##   #        0/2 nodes are available: 2 Insufficient ephemeral-storage
+##   #    and no Gateway error at all - the Gateway programs happily with no healthy backend.
+##   gcloud container clusters create <CLUSTER> ... --disk-size=200
+##
+## helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-gateway-gcloud-values.yml \
+##   --set mdcore_license_key=<KEY>
+##
+## ---------------------------------------------------------------------------------------------
+## Which GatewayClass?
+##
+##   gke-l7-global-external-managed     global external Application LB (this file). Anycast IP.
+##   gke-l7-regional-external-managed   regional external Application LB. Needs a proxy-only subnet.
+##   gke-l7-rilb                        regional INTERNAL Application LB. Needs a proxy-only subnet.
+##   gke-l7-gxlb                        the older global external LB (classic). Prefer the managed one.
+##
+## This is also the answer to "how do I make it internal": it is the GatewayClass, not an
+## annotation. The Ingress path used `kubernetes.io/ingress.class: gce-internal`; the Gateway API
+## equivalent is className: gke-l7-rilb, plus a proxy-only subnet.
+## ---------------------------------------------------------------------------------------------
+
+mdcore_license_key: <SET_LICENSE_KEY_HERE>   # A valid license key, **this value is mandatory**
+
+## MD Core settings that are saved in the "mdcore_env" config map
+MDCORE_REST_PORT: "8008"
+MDCORE_DB_MODE: "4"
+MDCORE_DB_TYPE: remote
+MDCORE_DB_HOST: postgres-core
+MDCORE_DB_PORT: "5432"
+MDCORE_CERT_PATH: "/cert"
+
+deploy_with_core_db: true
+storage_provisioner: hostPath
+## The host path on GKE nodes has to be somewhere with read/write permissions. On Container-Optimized
+## OS only /mnt/stateful_partition and /var are writable - the rest of the root filesystem is
+## read-only, so the chart default (a relative prefix) fails on GKE.
+hostPathPrefix: /mnt/stateful_partition/opswat-<APP_NAMESPACE>
+persistance_enabled: true
+
+core_components:
+  md-core:
+    name: md-core
+    ## ClusterIP, not LoadBalancer. In gateway mode the Google Cloud load balancer reaches the Pods
+    ## directly through a NEG, so a second, Service-level L4 load balancer would only cost money.
+    ## The GKE Gateway controller creates the NEG itself and annotates this Service with
+    ## cloud.google.com/neg; no annotation is needed here.
+    service_type: ClusterIP
+    sessionAffinity: ClientIP         # see the session-affinity note at the end of this file
+    replicas: 1
+
+exposure:
+  mode: gateway
+  gateway:
+    mode: dedicated
+    className: gke-l7-global-external-managed
+    name: core-gateway
+
+    ## Certificate Manager, GLOBAL Gateways only, binds here - on Gateway.metadata.annotations,
+    ## NOT in defaults.tls.options. Needs chart 5.24.2 or newer (exposure.gateway.annotations did
+    ## not exist before that). See the TLS section below before using it.
+    # annotations:
+    #   networking.gke.io/certmap: mdcore-cert-map
+
+    ## A reserved static IP is named through spec.addresses, not through the Ingress-era
+    ## networking.gke.io/addresses annotation, which the Gateway controller ignores.
+    ##   gcloud compute addresses create mdcore-ip --global
+    # addresses:
+    #   - type: NamedAddress
+    #     value: mdcore-ip
+
+  defaults:
+    ## Empty on purpose. A global Gateway's anycast VIP is only known after the Gateway is
+    ## Programmed, so it cannot be written here before the first install, and with no hostnames the
+    ## HTTPRoute matches any Host - so the load balancer's own IP works immediately.
+    ## Set a real hostname once DNS points at that VIP. A hostname that does not match what the
+    ## client sends returns 404 from the load balancer, not from MD Core.
+    hostnames: []
+    service: md-core
+    port: 8008
+    tls:
+      mode: None                      # see the TLS section below
+      secret: mdcore-tls
+
+  ## REQUIRED. The chart's default extraPolicies is an Envoy Gateway ClientTrafficPolicy, and
+  ## gateway.envoyproxy.io does not exist on a GKE cluster, so leaving it set makes `helm install`
+  ## fail with "no matches for kind ClientTrafficPolicy".
+  ##
+  ## Nothing is needed in its place: like Istio and Azure AGC, and unlike Envoy Gateway (400) and
+  ## NGINX Gateway Fabric (header silently dropped), the Google Cloud load balancer forwards MD
+  ## Core's `need_session_cookie` login header unchanged. Measured with a no-header control - the
+  ## session cookie appears only when the header is sent.
+  extraPolicies: []
+
+## Health checks
+## -------------
+## The load balancer health check is NOT the pod's readiness probe - Google Cloud creates its own
+## per-backend health check, and it cannot be disabled. Left alone it probes `/` on the backend
+## port, which MD Core answers with 200 (the web UI), so the default works here and this recipe
+## ships no HealthCheckPolicy. Verified on the live cluster: GKE created
+##   gkegw1-...-mdcore-md-core-8008-...   type HTTP, requestPath "/", portSpecification
+##                                        USE_SERVING_PORT
+## and the backend reported healthState: HEALTHY against the md-core Pod IP.
+##
+## If you put MD Core behind a path where `/` does not answer 200, attach a HealthCheckPolicy
+## pointing at an endpoint that does - /readyz needs no authentication:
+#
+# exposure:
+#   extraPolicies:
+#     - apiVersion: networking.gke.io/v1
+#       kind: HealthCheckPolicy
+#       metadata:
+#         name: mdcore-hc
+#       spec:
+#         targetRef:
+#           group: ""
+#           kind: Service
+#           name: md-core
+#         default:
+#           config:
+#             type: HTTP
+#             httpHealthCheck:
+#               requestPath: /readyz
+#               port: 8008
+
+## TLS
+## ---
+## `tls.mode: Terminate` with your own Kubernetes Secret WORKS on GKE Gateway, and is the path
+## validated for this recipe.
+##
+##   kubectl -n <ns> create secret tls mdcore-tls --cert=tls.crt --key=tls.key
+##
+## then set:
+##   exposure.defaults.tls.mode: Terminate
+##   exposure.defaults.tls.secret: mdcore-tls
+##
+## Google Cloud also offers Certificate Manager, and it binds in TWO DIFFERENT PLACES depending on
+## the scope of the Gateway. This is the one thing most likely to be got wrong:
+##
+##   GLOBAL  (gke-l7-global-external-managed, gke-l7-gxlb)
+##     Gateway.metadata.annotations: networking.gke.io/certmap: <certificate-map>
+##     -> exposure.gateway.annotations (above), NOT defaults.tls.options.
+##     The listener must then carry NO certificateRefs: GKE rejects a Gateway that has both the
+##     certmap annotation and certificateRefs.
+##
+##   REGIONAL (gke-l7-regional-external-managed, gke-l7-rilb)
+##     listener tls.options: networking.gke.io/cert-manager-certs: <cert1>,<cert2>
+##     -> exposure.defaults.tls.mode: providerManaged + tls.options. Note the key is
+##        `cert-manager-certs` and it takes CERTIFICATES, not a certificate MAP.
+##
+## So `tls.mode: providerManaged` is the Certificate Manager path for REGIONAL Gateways only.
+## For a global Gateway, Certificate Manager is reached through the annotation instead - see the
+## README for the gap this leaves in the chart.
+##
+## Both placements were tested on the live cluster, and GKE tells them apart explicitly:
+##
+##   certmap in defaults.tls.options  ->  Warning event on the Gateway:
+##     Error GWCER105: Listener "https" is invalid, err:
+##       invalid TLS option key "networking.gke.io/certmap"
+##     The listener is refused, but .status.conditions still reported Programmed=True from the
+##     last good model and the load balancer kept serving the previous certificate - so the
+##     rejected change looked exactly like a working deployment. The event is the only signal.
+##
+##   certmap in gateway.annotations   ->  GKE resolves it and names the missing resource:
+##     EXTERNAL_RESOURCE_NOT_FOUND: The resource
+##       '//certificatemanager.googleapis.com/projects/<N>/locations/global/
+##        certificateMaps/<map>' of type 'CertificateMap' was not found
+##     i.e. the annotation IS read and acted on. (That test used a map that did not exist; with a
+##     real certificate map this is the working global path.)
+##
+## Reverting to tls.mode: Terminate recovered both listeners in about 100 seconds with no manual
+## cleanup. While a bad certificate change is pending, Programmed flips between False and absent.
+##
+## GKE also supports pre-shared Compute SSL certificates. Unlike certmap, these are named as a
+## LISTENER option, not a Gateway annotation: tls.mode: providerManaged with
+##   exposure.defaults.tls.options:
+##     networking.gke.io/pre-shared-certs: <ssl-cert1>,<ssl-cert2>
+## (mutually exclusive with certificateRefs; not validated on the test cluster). The Ingress-era `networking.gke.io/managed-certificates`
+## annotation and the ManagedCertificate CRD are NOT supported by the Gateway controller.
+##
+## Turning HTTPS on does not turn HTTP off - the :80 listener is always rendered. Redirect or block
+## it at the Gateway if plaintext is unacceptable.
+##
+## Consequence of leaving tls.mode at None: MD Core issues its session cookie with `Secure`, which
+## browsers refuse to store over plain http://, so an HTTP-only frontend serves the REST API fine
+## but cannot complete a browser login. Turn TLS on if the web UI must be usable.
+
+## Readiness - Programmed=True is necessary, not sufficient
+## -------------------------------------------------------
+## A global external Application Load Balancer is programmed worldwide, which takes minutes, and
+## the Gateway reports success before the data plane is serving. Gate on Programmed:
+##
+##   kubectl -n <ns> get gateway core-gateway \
+##     -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}'
+##
+## ...and then still warm up. Turning the HTTPS listener on was measured going through two
+## distinct failure phases AFTER the Gateway and both listeners reported Programmed=True:
+##
+##   ~90s   connection failures (curl exit 7 / code 000) - the :443 listener is not accepting yet
+##   ~80s   HTTP 404 - TLS terminates, but the route is not attached to the new listener yet
+##   then   200
+##
+## The 404 phase is the trap: it looks like a hostname mismatch in the HTTPRoute, and it is not.
+## Retry for a few minutes before concluding anything is misconfigured. The HTTP listener on a
+## freshly created Gateway came up faster - it answered 200 on the first attempt once the Gateway
+## was Programmed - so this is mostly a cost of adding a listener to a live load balancer.
+##
+## When a listener is reprogrammed, the Gateway's status briefly reports the OLD generation
+## (observedGeneration lags), so a status read right after `helm upgrade` describes the previous
+## configuration. Check .status.listeners[].conditions[].observedGeneration against
+## .metadata.generation before trusting it.
+
+## Session affinity
+## ----------------
+## Not a Gateway API field. The `sessionAffinity: ClientIP` above acts on the Service, which the
+## load balancer bypasses when it sends traffic straight to Pods through the NEG. For affinity at
+## the load balancer, emit a GCPBackendPolicy through exposure.extraPolicies:
+#
+# exposure:
+#   extraPolicies:
+#     - apiVersion: networking.gke.io/v1
+#       kind: GCPBackendPolicy
+#       metadata:
+#         name: mdcore-affinity
+#       spec:
+#         targetRef:
+#           group: ""
+#           kind: Service
+#           name: md-core
+#         default:
+#           sessionAffinity:
+#             type: CLIENT_IP
+
+# Docker repo to use, this should be changed when using private images
+core_docker_repo: opswat

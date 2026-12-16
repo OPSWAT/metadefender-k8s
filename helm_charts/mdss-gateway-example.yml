@@ -1,0 +1,32 @@
+# Example values for exposing MDSS through the Gateway API instead of (or next to) an Ingress.
+# Prerequisites: Gateway API CRDs (standard channel, v1) and a Gateway controller, for example
+#   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.2.1/standard-install.yaml
+#
+# mdss_ingress is unchanged and keeps working; leave it disabled to use only the Gateway API.
+mdss_ingress:
+  enabled: false
+
+# Mode A: self-contained Gateway (standalone deployments). The chart creates the Gateway and the HTTPRoute.
+mdss_gateway:
+  enabled: true
+  host: <APP_NAMESPACE>-mdss.k8s
+  gateway:
+    create: true
+    className: nginx            # kubectl get gatewayclass
+    tls: true                   # terminate TLS with the Secret below (same Secret as mdss_ingress.secret)
+    secret: mdss-tls
+
+# Mode B: shared Gateway owned by the platform team. The chart creates only the HTTPRoute.
+# The Gateway must allow routes from this namespace (allowedRoutes) and have a listener for the host.
+# mdss_gateway:
+#   enabled: true
+#   host: mdss.example.com
+#   parentRefs:
+#     - name: shared-gateway
+#       namespace: gateway-system
+#       sectionName: https
+#   # Only if the shared Gateway's listener references a Secret living in this namespace:
+#   referenceGrant:
+#     enabled: true
+#     fromNamespace: gateway-system
+#     secret: mdss-tls

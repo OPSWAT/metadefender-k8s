@@ -63,17 +63,36 @@ core_ingress:
   host: <APP_NAMESPACE>-mdcore.k8s
   class: gce
 
-## Optional Gateway API example (GKE Gateway controller). See the GKE docs for certificate maps / NEG notes.
+## Optional Gateway API example (GKE Gateway controller), off by default.
+## Full recipe, with prerequisites and the TLS rules: mdcore-gateway-gcloud-values.yml.
+##
+## Switching to this replaces the core_ingress block above: set exposure.mode: gateway and the
+## chart renders a Gateway + HTTPRoute instead of an Ingress. Also set md-core's service_type to
+## ClusterIP - in gateway mode the load balancer reaches Pods through a NEG, so the LoadBalancer
+## Service above would only add a second, redundant L4 load balancer.
 # exposure:
 #   mode: gateway
 #   gateway:
 #     mode: dedicated
-#     className: gke-l7-global-external-managed
+#     className: gke-l7-global-external-managed   # gke-l7-rilb for an internal LB
 #   defaults:
-#     hostnames:
-#       - <APP_NAMESPACE>-mdcore.k8s
+#     ## Leave empty to accept any Host (the load balancer's own IP works). A hostname set here
+#     ## must match what the client sends, or the load balancer returns 404 before MD Core sees it.
+#     hostnames: []
 #     tls:
-#       mode: providerManaged
+#       ## Terminate with your own Kubernetes TLS Secret - validated on GKE.
+#       mode: Terminate
+#       secret: mdcore-tls
+#   ## REQUIRED: the chart default is an Envoy Gateway ClientTrafficPolicy, and
+#   ## gateway.envoyproxy.io does not exist on GKE.
+#   extraPolicies: []
+#
+## Google Certificate Manager instead of a Secret - note it binds in two different places,
+## and NEITHER of them is defaults.tls.options on a global Gateway:
+##   global   (gke-l7-global-external-managed): exposure.gateway.annotations
+##              networking.gke.io/certmap: mdcore-cert-map        # chart 5.24.2+
+##   regional (gke-l7-regional-external-managed, gke-l7-rilb): tls.mode providerManaged +
+##              tls.options networking.gke.io/cert-manager-certs: <cert>,<cert>
 
 # enable TLS
 # md-core:

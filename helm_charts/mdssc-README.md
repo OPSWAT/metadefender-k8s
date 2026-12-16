@@ -69,7 +69,7 @@ The following table lists the configurable parameters of the Metadefender_softwa
 | `mdssc-common-environment.BUILD_VERSION` |  | `"3.4.1.369"` |
 | `mdssc-common-environment.RABBITMQ_SCANNING_PREFETCH_COUNT` |  | `"20"` |
 | `mdssc-common-environment.HTTPS_ACTIVE` |  | `"no"` |
-| `mdssc-common-environment.BRANCH` | Set Platform version (image tag) | `"platform-2.5.1"` |
+| `mdssc-common-environment.BRANCH` | Image tag for a `custom_repo` component with no `digest`, `tag` or `is_mdssc` | `"2.7.2-mdssc"` |
 | `mdssc-common-environment.MDSSC_BRANCH` | Set MDSSC version (image tag) | `"4.0.0"` |
 | `mdssc-common-environment.LOG_LEVEL` |  | `"4"` |
 | `mdssc-common-environment.APP_LOG_LEVEL` |  | `"INFORMATION"` |
@@ -250,12 +250,17 @@ The following table lists the configurable parameters of the Metadefender_softwa
 | `mdssc_components.containers.extra_labels.aws-type` |  | `"fargate"` |
 | `mdssc_components.containers.resources.requests.memory` |  | `"0.125Gi"` |
 | `mdssc_components.containers.resources.requests.cpu` |  | `"0.010"` |
+| `mdssc_components.rabbitmq.restart_on_upgrade` | Recreate the pod when the chart version changes. The bundled RabbitMQ must restart on an upgrade, because a new release can change queue properties and a running broker keeps the old queues | `true` |
+| `mdssc_components.rabbitmq.strategy.type` | Stop the old broker before the new one starts | `"Recreate"` |
 | `mdssc_components.md-platform.name` |  | `"md-platform"` |
 | `mdssc_components.md-platform.custom_repo` |  | `true` |
-| `mdssc_components.md-platform.image` | Consolidated platform image (job-dispatcher, logging, scanning, notification) | `"mdcloudservices_mdplatform"` |
+| `mdssc_components.md-platform.image` | Consolidated platform image (job-dispatcher, logging, scanning, notification, licensing, identity) | `"mdp_platform"` |
+| `mdssc_components.md-platform.digest` | Platform image digest. A component with `digest` ignores `tag` and `BRANCH` | `"sha256:1a88fa25…"` |
 | `mdssc_components.md-platform.extra_labels.aws-type` |  | `"fargate"` |
 | `mdssc_components.md-platform.resources.requests.memory` |  | `"2Gi"` |
 | `mdssc_components.md-platform.resources.requests.cpu` |  | `"1.500"` |
+| `mdssc_components.configurationservice.image` | Platform configuration service | `"mdp_configuration"` |
+| `mdssc_components.configurationservice.digest` | Configuration service image digest | `"sha256:dc43adf3…"` |
 | `mdssc_components.common-services.name` |  | `"common-services"` |
 | `mdssc_components.common-services.custom_repo` |  | `true` |
 | `mdssc_components.common-services.image` | Consolidated common image (discovery, remediations, storages, workflowmanager) | `"mdcloudservices_commonservices"` |

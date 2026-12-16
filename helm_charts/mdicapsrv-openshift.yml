@@ -14,11 +14,11 @@
 # OpenShift ignores the image's USER directive and assigns a UID from the
 # namespace's openshift.io/sa.scc.uid-range annotation, keeping GID 0 as the
 # primary group. The UIDs values.yaml pins (999 for postgres and the init
-# container, 1000 for md-icapsrv) fall outside that range, so the restricted-v2
-# SCC rejects the pod outright. Setting them to null deletes the keys from the
-# merged values; runAsNonRoot still forbids root, and dropping ALL capabilities
-# keeps the containers admissible under restricted-v2 without depending on a UID
-# the platform will not grant.
+# container, 1000 for md-icapsrv and the cleanup_db job) fall outside that range,
+# so the restricted-v2 SCC rejects the pod outright. Setting them to null deletes
+# the keys from the merged values; runAsNonRoot still forbids root, and dropping
+# ALL capabilities keeps the containers admissible under restricted-v2 without
+# depending on a UID the platform will not grant.
 #
 # Requires MD ICAP Server 5.14.1 or later.
 
@@ -43,6 +43,18 @@ postgres_mdicapsrv:
   # Without it postgres uses the mount root, which it does not own under an arbitrary
   # UID, and initdb fails with "could not change permissions of directory".
 
+cleanup_db:
+  # The cleanup_db CronJob (off by default) pins runAsUser/runAsGroup 1000 in
+  # values.yaml. That UID is outside the namespace range, so restricted-v2 refuses
+  # the Job's pod ("runAsUser: Invalid value: 1000: must be in the ranges: [...]")
+  # and the Job never starts. Null them so the SCC injects the namespace UID; the
+  # rest of the securityContext (runAsNonRoot, drop ALL, seccomp) is inherited.
+  # The job sets HOME=/tmp and installs psycopg2 under /tmp, so it needs no
+  # writable home directory under the arbitrary UID.
+  securityContext:
+    runAsUser: null
+    runAsGroup: null
+
 icap_components:
   md_icapsrv:
     # Same reasoning as postgres_mdicapsrv above -- the SCC supplies the fsGroup for
@@ -63,7 +75,7 @@ icap_components:
     # values.yaml when that init container changes.
     initContainers:
       - name: check-db-ready
-        image: postgres:16.6
+        image: postgres:16.16-bookworm
         envFrom:
           - configMapRef:
               name: mdicapsrv-env

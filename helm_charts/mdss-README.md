@@ -1,8 +1,8 @@
 
-Metadefender for secure storage
+MetaDefender Storage Security
 ===========
 
-This is a Helm chart for deploying MetaDefender for Secure Storage (https://docs.opswat.com/mdss/installation/kubernetes-deployment) in a Kubernetes cluster
+This is a Helm chart for deploying MetaDefender Storage Security (https://docs.opswat.com/mdss/installation/kubernetes-deployment) in a Kubernetes cluster
 
 This chart can deploy the following depending on the provided values:
 - All MDSS services in separate pods 
@@ -11,6 +11,7 @@ This chart can deploy the following depending on the provided values:
 In addition to the chart, we also provide a number of values files for specific scenarios:
 - mdss-aws-eks-values.yml - for deploying in an AWS environment using Amazon EKS
 - mdss-azure-aks-values.yml - for deploying in an Azure environment using AKS
+- mdss-openshift.yml - for deploying on Red Hat OpenShift (see [OpenShift deployment](#openshift-deployment))
 
 ## Installation
 
@@ -47,29 +48,27 @@ mdss_components:
     securityContext: null
 ```
 
-### Exposing MDSS on OpenShift
-The chart can create the OpenShift Route for you. It is rendered from `templates/route-template.yml` and is only created when `mdss_route.enabled` is `true`. `mdss_route` is absent from the chart's default values, so the template is inert on non-OpenShift clusters and the Route API does not need to exist there. `mdss-openshift.yml` enables it:
+### OpenShift deployment
 
-```yaml
-mdss_route:
-  enabled: true
-  name: mdss-route
-  service: webclient
-  port: 80
-  host: ""                             # empty -> OpenShift generates the hostname
-  annotations:
-    haproxy.router.openshift.io/timeout: 60s
-  tls:
-    termination: edge
-    insecureEdgeTerminationPolicy: Redirect
+For Red Hat OpenShift and OKD, use [mdss-openshift.yml](mdss-openshift.yml) and follow [mdss-openshift-README.md](mdss-openshift-README.md). It covers the prerequisites (SCCs, service accounts, storage, network policies), installing with `oc` and `helm` or from the web console, OpenShift-specific configuration, Routes and Ingress, and troubleshooting. In short:
+
+```console
+oc new-project mdss
+oc create sa mdss -n mdss
+oc adm policy add-scc-to-user privileged -z mdss -n mdss       # cluster admin
+helm install mdss mdk8s/metadefender_storage_security -n mdss -f mdss-openshift.yml
+oc get route mdss-route -n mdss
 ```
 
-The Route points at `webclient`, which serves the web UI and forwards `/api` to `apigateway`, so one Route covers both. With `host` left empty, OpenShift generates `<route-name>-<namespace>.apps.<cluster-domain>`. Set `host` for a fixed hostname; the `<APP_NAMESPACE>` placeholder is replaced with the release namespace. TLS terminates at the router (`edge`) with the router's default certificate, and plain HTTP is redirected to HTTPS; add `certificate` and `key` under `tls` to serve your own. The timeout annotation raises the router's 30 s default to the 60 s that `webclient`'s nginx allows.
+### Exposing MDSS with the Gateway API
+`mdss_ingress` is unchanged and keeps working. As an alternative (or next to it) the chart can create Gateway API resources from `templates/gateway-template.yml`, only when `mdss_gateway.enabled` is `true`. `mdss_gateway` is absent from the default values, so existing deployments render exactly as before and the Gateway API CRDs are not needed unless you enable it. `mdss-gateway-example.yml` shows both modes.
 
-Check the assigned hostname after installation with:
-```
-oc get route mdss-route
-```
+Prerequisites: Kubernetes 1.26+, the Gateway API CRDs (standard channel, `v1`) and a Gateway controller (NGINX Gateway Fabric, Istio, Envoy Gateway, a cloud-managed gateway, ...).
+
+- **Shared Gateway** (the platform team owns the Gateway): set `mdss_gateway.parentRefs`; the chart renders only the `HTTPRoute`. Set `mdss_gateway.referenceGrant.enabled`, `fromNamespace` and `secret` (all required, so the grant exposes only that one Secret) if the Gateway's listener uses a TLS Secret that lives in the MDSS namespace.
+- **Self-contained Gateway**: set `mdss_gateway.gateway.create: true` and `gateway.className`; the chart renders a `Gateway` with one listener for `host` plus the `HTTPRoute`. `gateway.tls: true` adds an HTTPS listener terminating TLS with `gateway.secret` (default `mdss-tls`, as for the Ingress).
+
+Mapping from `mdss_ingress`: `host` -> `hostnames`, `service`/`port` -> `backendRefs`, the `/` Prefix path -> a `/` `PathPrefix` match, `tls`/`secret` -> listener `certificateRefs`, `class` -> `gateway.className`. The `ingress.kubernetes.io/rewrite-target: /` annotation has no equivalent and is not needed, since the route forwards `/` unchanged. Controller-specific `ingress_annotations` have no portable equivalent: use `mdss_gateway.annotations`, `gateway.annotations` or `filters` for what your controller supports.
 
 ## Upgrading
 The helm upgrade command can be used to upgrade the mdss services using the latest helm chart:
@@ -83,6 +82,10 @@ Before performing any upgrade, review the following best practices:
 
 - **Back up the database**: Always take a full backup of your PostgreSQL database before upgrading. For in-cluster deployments this means snapshotting the persistent volume; for externally managed databases use the provider's native backup/snapshot mechanism. Keep the backup until the new version has been validated in production.
 - **Read the release notes**: Check for any breaking changes or required configuration updates in the target release before upgrading.
+- **Removed storage provisioners**: a release that keeps the bundled PostgreSQL on `no-provisioner`, `minikube-hostpath` or `efs.csi.aws.com` needs the steps in [Releases that used no-provisioner, minikube-hostpath or efs.csi.aws.com](#releases-that-used-no-provisioner-minikube-hostpath-or-efscsiawscom) before `helm upgrade`.
+- **New image names from 4.7.0**: the MetaDefender Storage Security images are `opswat/mdss_*` and `opswat/mdp_*`, no longer `opswat/mdcloudservices_*`. If you pull from your own registry (`mdss_docker_repo`) or set `mdss_components.<name>.image` yourself, copy the new images there first. To list them: `helm template my_mdss <path_to_chart> -f my-values.yml | grep 'image:' | sort -u`.
+- **Components removed in 4.7.0**: `mongodb` and `mongomigrations` are no longer part of the chart. Remove them from `mdss_components` in your values before `helm upgrade`; otherwise the upgrade stops with an error that names them.
+- **Auto onboarding**: the onboarding Job is meant for the first install. Set `auto_onboarding: false` before `helm upgrade`: Kubernetes cannot change an existing Job, so the upgrade fails while it is `true`. With `false`, Helm removes the finished Job and keeps the `onboarding-env` secret with the user's credentials.
 - **Blue-green deployment**: For production environments where rollback safety is critical, consider a blue-green upgrade strategy:
   1. Clone your existing PostgreSQL database to a separate instance (e.g. a snapshot-restored replica or a managed DB clone).
   2. Deploy the new chart version into a separate namespace (e.g. `mdss-green`), pointing it at the cloned database:
@@ -91,7 +94,7 @@ Before performing any upgrade, review the following best practices:
        --set POSTGRESQL_URL="<connection_string_to_cloned_db>"
      ```
   3. Validate functionality of the new deployment against the cloned data without affecting production traffic.
-  4. Switch ingress or DNS to the new namespace once satisfied.
+  4. Switch ingress or DNS to the new namespace once satisfied, at a moment when no scan or remediation is running.
   5. If issues arise, revert by routing traffic back to the original namespace — the original database remains untouched.
   6. Decommission the old deployment and cloned database after a suitable validation period.
 
@@ -103,31 +106,33 @@ The helm chart is configured by default to use the latest compatible version of 
 
 #### Upgrading from MongoDB (versions prior to v4.0.0)
 
-Starting with MDSS v4.0.0, PostgreSQL replaces MongoDB as the primary database backend. If upgrading from an older MongoDB-based deployment, follow the official [Upgrade Guide to PostgreSQL](https://www.opswat.com/docs/mdss/configuration/upgrade-to-postgresql#upgrade-options) which covers three upgrade options:
-
-- **Option 1 – Standard upgrade with migration**: Recommended for small to medium deployments where historical data is required. Data is migrated automatically; no extra configuration needed. Note that migration takes approximately 2–3 hours per 1 million files.
-- **Option 2 – Skip data migration**: Recommended for large deployments or when historical data is not critical. The chart sets `SKIP_MONGO_TO_PG: "yes"` by default, so migration is skipped unless explicitly removed from the values. This provides immediate availability of the new version without waiting for data migration.
-- **Option 3 – Blue-green deployment**: Recommended for production environments requiring zero downtime. Deploy v4.0.0 in parallel, test it, then cut over storage processing with easy rollback capability.
+This chart no longer carries the MongoDB to PostgreSQL migration. A deployment that still runs on MongoDB (MDSS 3.x) must first be upgraded to MDSS 4.6.1 with the 4.6.1 version of this chart, the last release that contains the migration, following the [Upgrade Guide to PostgreSQL](https://www.opswat.com/docs/mdss/upgrade/upgrade-guide-to-postgresql), and only then to this version.
 
 #### Schema migrations
 Database schema migrations are handled automatically by the `pgmigrations` pod, which runs as an init step before any other MDSS containers start up. No manual migration steps are required — ensure the `pgmigrations` pod completes successfully before troubleshooting other service startup issues.
 
 #### Upgrading with an externally managed database
-When using an external (managed) database, the database itself holds all persistent state. In this case it is **strongly recommended to perform a clean reinstall** rather than a rolling upgrade, to avoid schema or configuration conflicts:
+When using an external (managed) database, the database itself holds all persistent state, so the release can be removed and recreated without losing anything. `helm upgrade` works here as well, but a **clean reinstall is recommended**, and the more so the older the current version and the larger the database: the schema migrations cover every version in between and run over all existing data, so they take longer and a failed or interrupted migration is harder to recover from the more versions and data they span. A clean reinstall guarantees that no service of the previous version touches the database while the migrations run and that every service starts only once the schema is at the new version:
 ```
 helm delete my_mdss
 helm install my_mdss <path_to_chart>
 ```
+Take a backup first in either case, see [General recommendations](#general-recommendations).
 
-The following components are non-persistent and can be updated to the latest compatible version by setting the respective image tag:
- - RabbitMQ: `rabbitmq:4.1.0-alpine`
- - Redis Cache: `redis:7.4.1-alpine`
+### Upgrading third-party services
+The chart deploys PostgreSQL, RabbitMQ and Redis from the upstream images and pins their tags in `values.yaml` (currently `postgres:17`, `rabbitmq:4.3.6-alpine`, `redis:8.10.2-alpine`). The chart releases move these tags along with the MDSS release, so upgrading the chart upgrades them as well; the same tags can be set in the values to upgrade one of them independently.
+
+- **RabbitMQ and Redis** hold transient data only (queued work, cache). Changing the image tag and running `helm upgrade` is enough. They roll with `maxSurge: 0` (see [Deployment strategy](#deployment-strategy)), so the component is unavailable for the few seconds the pod is replaced; the MDSS services reconnect once it is back and work in progress is retried. Do this when no scan is running.
+- **PostgreSQL** (in-cluster): a new minor version (e.g. `17.x`) is just an image tag change. A new major version (e.g. `17` → `18`) is **not**: the data directory format is tied to the major version and the new image refuses to start on the old directory. Take a backup, dump the database with the old version and restore it into the new one (or run `pg_upgrade`), then point the chart at the new image. Do not change the major version together with an MDSS upgrade.
+- **Externally managed services**: upgrade them with the provider's own procedure (managed database/cache/broker maintenance or version upgrade), with a backup or snapshot first for the database. Nothing changes in the MDSS release; the services reconnect after the provider-side restart. Schedule the maintenance when no scan is running, and keep the versions within those the chart deploys by default.
 
 ## Operational Notes
 The entire deployment can be customized by overwriting the chart's default configuration values. Here are a few point to look out for when changing these values:
 - By default, a PostgreSQL 17 database is deployed alongside the MDSS deployment
 - In a production environment it's recommended to use an external service for the database and set `deploy_with_mdss_db` to false in order to not deploy an in-cluster database
-- When using an external database, prefer a clean reinstall (`helm delete` / `helm install`) over `helm upgrade`, since the database holds all persistent state and a clean install avoids potential schema or configuration conflicts
+- The in-cluster database gets a memory-backed `/dev/shm` of up to 1 GiB (`mdss_components.postgres-mdss.shm_size`), where PostgreSQL's parallel queries allocate shared memory. With the container runtime's 64 MB default they can fail with `could not resize shared memory segment ... No space left on device`. The volume takes memory only as it fills, and that memory counts toward the pod's memory limit when one is set. A `/dev/shm` mount of your own in `extraVolumeMounts` takes its place
+- When using an external database, prefer a clean reinstall (`helm delete` / `helm install`) over `helm upgrade` for version upgrades, especially from an old version or with a large database: the database holds all persistent state, and a clean install runs the schema migrations without any service of the previous version touching the database (see [Upgrading](#upgrading))
+- PDF report downloads (`/api/report/download/`) can take minutes: the report is built in full before its first byte is sent, and the webclient's nginx waits up to 1800 s for it (60 s for every other request). An ingress controller or load balancer in front of `webclient` has its own timeout, and a large report ends with 504 when that one is shorter. Raise it to 1800 s, for example `nginx.ingress.kubernetes.io/proxy-read-timeout: "1800"` under `mdss_ingress.ingress_annotations` for ingress-nginx, the idle timeout of an AWS load balancer, or `timeoutSec` in a GKE BackendConfig. On OpenShift, see [mdss-openshift-README.md](mdss-openshift-README.md#routes)
 - By default, when accessing the MDSS web interface for the first time, the user onboarding process is presented and the initial credentials must be set. To skip this and have a preconfigured user and an initial setup, the following values can be set:
 ```yaml
 # Auto onboarding settings
@@ -217,9 +222,23 @@ deploymentStrategy:
 
 A new pod is started and must be running before an old one is stopped, so restarts, configuration changes and scaling do not interrupt a service.
 
+The `webclient` serves a startup page that shows the database migration and the services while they start, and the console once the whole stack has started. Its probes check the webclient pod only:
+
+- **Readiness:** ready while nginx has a page to serve, the startup page or the console, and answers for it. The Ingress sends traffic to a new webclient pod a few seconds after it starts, also during a migration that takes hours, so an upgrade replaces the old version's console with the startup page at once. An nginx that stops answering leaves the Service within about 15 seconds.
+- **Liveness:** nginx answers a static file itself, without the API gateway or the database, every 20 seconds; after 3 failures the container is restarted. A long migration or a stopped service never restarts the webclient.
+- **Stopping:** a stopping webclient pod keeps serving for 10 seconds (`preStop`), because the Ingress controller still sends it requests for a few seconds after it has left the Service. Its grace period is 15 seconds.
+
+So `helm upgrade --wait` and `kubectl rollout status deploy/webclient` return once the pods have started, not when MetaDefender Storage Security is usable. To wait for that, follow the startup page, or read its status file until `state` is `ready`:
+
+```
+curl -s http://<ingress-host>/deployment-status/startup.json
+```
+
+The internal services start, stop and scale independently and are not probed individually.
+
 The databases, RabbitMQ, Redis and the migration pods override this with `maxSurge: 0` / `maxUnavailable: 1`: the old pod is stopped before its replacement is created, so two copies are never started side by side (without it, Kubernetes' default would start a second PostgreSQL on the same data directory while the first is still running). The replacement can be created while the old pod is still shutting down; PostgreSQL's data directory lock keeps a second instance from using the data until the first has exited. Any component can set its own `strategy`, e.g. `strategy: {type: Recreate}`, which also waits for the old pod to be fully gone. Set `Recreate` at install time: switching an existing Deployment from `RollingUpdate` to `Recreate` is rejected on upgrade by Helm 4 (server-side apply cannot remove the `rollingUpdate` defaults the API server filled in).
 
-Running two different MDSS versions side by side is not supported. During an in-place `helm upgrade` to a new version each service rolls independently, so for version upgrades follow the recommendations in [Upgrading](#upgrading) (blue-green, or a clean reinstall with an external database), or at least upgrade with
+The rolling strategy keeps a single version available through restarts, configuration changes and scaling. It does **not** make a version upgrade zero-downtime: running two different MDSS versions side by side is not supported, during an in-place `helm upgrade` to a new version each service rolls independently while the schema migrations run, and the application is unavailable for the duration of the migrations and the restart of the services. The only no-downtime upgrade path is the blue-green procedure in [Upgrading](#upgrading): a second deployment in another namespace or cluster, switched over once ready and when no scan is running. For an in-place version upgrade follow the recommendations in [Upgrading](#upgrading) (clean reinstall with an external database), or at least upgrade with
 
 ```
 helm upgrade my_mdss <path_to_chart> \
@@ -235,32 +254,111 @@ When an HPA or KEDA manages a component, the chart leaves `replicas` out of its 
 
 All MDSS services are stateless: configuration comes from the ConfigMaps and Secrets rendered by the chart, and all persistent state (configuration, scan results, license activation) lives in the PostgreSQL database. RabbitMQ and Redis only hold transient data. This is what allows the services to be scaled, rescheduled and replaced freely.
 
-The only volume the chart creates is the in-cluster database's data directory. With an external database (`deploy_with_mdss_db: false`) nothing in the deployment needs persistent storage. `persistance_enabled: false` removes the volumes entirely, making the in-cluster database ephemeral as well (useful for tests; its data is lost when the pod is recreated). Services write their logs to the container filesystem (or only to stdout with `ROTATELOGS_ENABLED: "false"`), so collect logs from stdout in the cluster.
+The only volume the chart creates by default is the in-cluster database's data directory (RabbitMQ can keep its queues on one as well, see [Persistent storage for the bundled RabbitMQ](#persistent-storage-for-the-bundled-rabbitmq)). With an external database (`deploy_with_mdss_db: false`) nothing in the deployment needs persistent storage. `persistance_enabled: false` removes the volumes entirely, making the in-cluster database ephemeral as well (useful for tests; its data is lost when the pod is recreated). Services write their logs to the container filesystem (or only to stdout with `ROTATELOGS_ENABLED: "false"`), so collect logs from stdout in the cluster.
 
 ### Persistent storage for the bundled PostgreSQL
 
-The PostgreSQL pod deployed with the chart (`postgres-mdss`, enabled by `deploy_with_mdss_db: true`) is the only component with a volume: its data directory `/var/lib/postgresql/data`. Storage is selected with `storage_provisioner`; ready-to-use values are in [mdss-persistent-postgres-example.yml](mdss-persistent-postgres-example.yml).
+The PostgreSQL pod deployed with the chart (`postgres-mdss`, enabled by `deploy_with_mdss_db: true`) is the only component with a volume: its data directory `/var/lib/postgresql/data`. Ready-to-use values are in [mdss-persistent-postgres-example.yml](mdss-persistent-postgres-example.yml).
 
-| `storage_provisioner` | Where the data lives | Survives pod restart | Survives node loss | Extra values |
-|---|---|---|---|---|
-| `hostPath` (default) | `/<hostPathPrefix>/postgres-mdss` on the node | yes | no | `hostPathPrefix` |
-| `no-provisioner` | local static PV (`/data/<namespace>-<storage_name>`) with node affinity, 15Gi | yes | no | `storage_name`, `storage_node` |
-| `efs.csi.aws.com` | existing AWS EFS file system, path `/<namespace>` | yes | yes | `storage_name`, `EfsVolumeHandle` |
-| `minikube-hostpath` | minikube dynamic provisioner | yes | no | `storage_name` |
+| Values | Where the data lives | Survives pod restart | Survives node loss |
+|---|---|---|---|
+| `storage_provisioner: hostPath` (default) | `/<hostPathPrefix>/postgres-mdss` on the node | yes | no |
+| `pvc.enabled: true` | a PersistentVolumeClaim the chart creates, from any StorageClass | yes | depends on the StorageClass (yes for network disks such as EBS, Azure Disk, GCE PD) |
+| `pvc.existingClaim: <name>` | a PersistentVolumeClaim you created | yes | depends on the volume |
+| `persistance_enabled: false` | nowhere, the database is lost whenever the pod is recreated | no | no |
 
-- For every provisioner except `hostPath` the chart creates a StorageClass named `<namespace>-<storage_name>`, a PersistentVolumeClaim named `<storage_name>-pvc` (ReadWriteMany, 15Gi) and mounts it with the subPath `postgres-mdss`. The PVs and the PVC use a `Retain` reclaim policy, so the data stays after `helm uninstall`. Delete the PV and its backing data by hand when you no longer need it.
-- Dynamic StorageClasses (EBS, Azure Disk, GCE PD) are not selectable through these values. On those clusters keep `hostPath` for evaluation, or use a managed external database (`deploy_with_mdss_db: false`, `POSTGRESQL_URL`), which is the recommended setup for production.
-- `persistance_enabled: false` removes the volume entirely and the database is lost whenever the pod is recreated.
-- Do not change `storage_provisioner` on an existing release: the data stays in the old location and the new pod starts with an empty database. Back up first, as described in [Upgrading](#upgrading).
+The `pvc` values:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `pvc.enabled` | `false` | Create a PVC and mount it instead of the hostPath folder |
+| `pvc.name` | `postgres-mdss-data` | Name of the PVC; the Deployment mounts the same name |
+| `pvc.existingClaim` | `""` | Mount this existing PVC and create none (`pvc.enabled` is not needed) |
+| `pvc.storageClassName` | `""` | StorageClass of the PVC; empty uses the cluster's default StorageClass |
+| `pvc.accessModes` | `[ReadWriteOnce]` | PostgreSQL runs as a single pod, so `ReadWriteOnce` is enough |
+| `pvc.size` | `20Gi` | Requested size |
+
+- On a PVC the data directory is mounted with the subPath `postgres-mdss`, so the data is in the `postgres-mdss` folder of the volume.
+- `helm uninstall` deletes the PVC the chart created, and most dynamic StorageClasses delete the disk with it. To keep the database across an uninstall, create the PVC yourself and set `pvc.existingClaim`: the chart never deletes it.
+- Do not switch between hostPath and a PVC on an existing release: the data stays in the old location and the new pod starts with an empty database. Back up first, as described in [Upgrading](#upgrading).
 - When PostgreSQL sits on its own disk, also set `GUARDRAILS_PG_DISK_SIZE_BYTES` (and, if needed, `GUARDRAILS_DISK_MONITOR_PATH`) so the disk guardrails watch it.
 
 ```bash
 helm install my_mdss mdk8s/metadefender_storage_security -f mdss-persistent-postgres-example.yml
 ```
 
+#### Releases that used `no-provisioner`, `minikube-hostpath` or `efs.csi.aws.com`
+
+These `storage_provisioner` values were removed. `helm upgrade` with one of them stops with an error before it changes anything. Releases on `hostPath` are not affected.
+
+The data of such a release is in the `postgres-mdss` folder of the PVC its PostgreSQL pod mounts, the same layout the chart uses now. Charts up to 4.6.1 mount a PVC named `<storage_name>`, which you created yourself; the PVC the chart created, `<storage_name>-pvc`, is not the one the pod uses there. To keep the data:
+
+1. Back up the database.
+2. Read the name of the PVC the pod mounts:
+   ```bash
+   kubectl -n <namespace> get deploy postgres-mdss -o jsonpath='{.spec.template.spec.volumes[?(@.name=="postgres-mdss")].persistentVolumeClaim.claimName}'
+   ```
+3. Tell Helm not to delete the objects the old chart created, which the new chart no longer renders:
+   ```bash
+   kubectl -n <namespace> annotate pvc <storage_name>-pvc helm.sh/resource-policy=keep
+   kubectl annotate pv <namespace>-<storage_name>-pv helm.sh/resource-policy=keep   # no-provisioner and efs.csi.aws.com only
+   kubectl annotate storageclass <namespace>-<storage_name> helm.sh/resource-policy=keep
+   ```
+4. Upgrade with `storage_provisioner: hostPath` (or remove the value) and `pvc.existingClaim` set to the name from step 2. Drop `storage_name`, `storage_node` and `EfsVolumeHandle`.
+
+After the upgrade these objects are no longer part of the release, so `helm uninstall` leaves them; delete them by hand when they are no longer needed.
+
+### Persistent storage for the bundled RabbitMQ
+
+By default the RabbitMQ pod deployed with the chart (`rabbitmq`) keeps its queues, and the messages waiting in them, in the pod. Whenever the pod is recreated, for example by a node drain, an eviction, an out-of-memory kill or an upgrade that changes RabbitMQ, the work waiting in the queues is lost, such as files queued for scanning.
+
+With a data folder, RabbitMQ keeps its queues and their messages in `/<hostPathPrefix>/rabbitmq` on the node, and starts with them again when the pod comes back, so that work is still processed. Messages sent while RabbitMQ is down are not in the folder. Everything else (configuration, scan results, license activation) stays in PostgreSQL either way: the folder holds only work in progress, so losing it loses only that work.
+
+#### Before you turn it on
+
+- RabbitMQ has to start as root, as it does by default. With a non-root `securityContext` it cannot write to the folder and stops with `Failed to create cookie file '/var/lib/rabbitmq/.erlang.cookie': eacces`.
+- The namespace has to allow hostPath volumes. Pod Security `restricted` and OpenShift's `restricted-v2` do not; keep the default there.
+- The folder is on the node the pod runs on. When Kubernetes moves RabbitMQ to another node, it starts with that node's folder: empty, so the queued work is lost as without the folder, or with the queues it left there the last time it ran on that node, whose messages are then processed again. On a cluster with several nodes the folder therefore keeps queued work only while RabbitMQ stays on its node.
+- On EKS Fargate, which cannot mount a folder on the node, RabbitMQ has to run on a regular node: remove its Fargate label.
+- The folder is used also when PostgreSQL is on a PVC (`pvc.enabled` or `pvc.existingClaim`).
+
+#### Turn it on
+
+```yaml
+mdss_components:
+  rabbitmq:
+    persistentDir: /var/lib/rabbitmq
+    extra_labels: null                  # EKS Fargate only: removes the Fargate label
+```
+
+Apply it with `helm upgrade` when no scan is running: RabbitMQ restarts once, and the work queued at that moment is lost one last time. From then on its log shows `data dir : /var/lib/rabbitmq/mnesia/rabbit@localhost`, and after each restart `Recovering <n> queues`:
+
+```bash
+kubectl -n <namespace> logs deploy/rabbitmq | grep -E 'data dir|Recovering'
+```
+
+#### While it is on
+
+- `helm upgrade` keeps the folder. The services take care of the queues of the previous version when they start; there is nothing to clean up by hand.
+- RabbitMQ creates its user from `RABBITMQ_DEFAULT_USER` and `RABBITMQ_DEFAULT_PASS` only when it starts with an empty folder. To change them later, start RabbitMQ empty (below) with the new values.
+- After RabbitMQ has moved to another node, delete the folder on the node it left (`sudo rm -rf /<hostPathPrefix>/rabbitmq`), so a later move back does not bring that old queued work back.
+- `helm uninstall` does not delete the folder. Before installing again with a new database, delete it (`sudo rm -rf /<hostPathPrefix>/rabbitmq` on its node), so the new installation does not receive the old one's queued work.
+
+#### Start RabbitMQ empty, or turn the folder off
+
+To start RabbitMQ empty, stop it, delete the folder on its node, and start it again. Only the queued work is lost; the services reconnect on their own.
+
+```bash
+kubectl -n <namespace> scale deploy/rabbitmq --replicas=0
+sudo rm -rf /<hostPathPrefix>/rabbitmq          # on the node RabbitMQ ran on
+kubectl -n <namespace> scale deploy/rabbitmq --replicas=1
+```
+
+To turn the folder off, remove `persistentDir` from your values (or set `persistance_enabled: false`) and run `helm upgrade`. The folder stays on the node; delete it by hand.
+
 ### Non-root user and read-only root filesystem
 
-[mdss-noroot-rofs.yml](mdss-noroot-rofs.yml) runs every MDSS service as UID 1000 with a read-only root filesystem, no privilege escalation and the RuntimeDefault seccomp profile. The chart mounts emptyDir volumes at `/tmp` and `/var/tmp` for any component with `readOnlyRootFilesystem: true`.
+[mdss-noroot-rofs.yml](mdss-noroot-rofs.yml) runs every MDSS service as UID 1000 with a read-only root filesystem, no privilege escalation and the RuntimeDefault seccomp profile. The chart mounts emptyDir volumes at `/tmp`, `/var/tmp` and `/app/logs` for any component with `readOnlyRootFilesystem: true` (`/app/logs` only when the component does not mount its own volume there).
 
 The upstream PostgreSQL, RabbitMQ and Redis images are opted out with `securityContext: {}`. Note it has to be `{}` and not `null`: Helm drops keys set to `null`, and the component would silently inherit the global security context again. For a fully non-root deployment use an external database and non-root variants of RabbitMQ and Redis.
 
@@ -268,19 +366,7 @@ The upstream PostgreSQL, RabbitMQ and Redis images are opted out with `securityC
 helm install my_mdss <path_to_chart> -f mdss-noroot-rofs.yml
 ```
 
-### OpenShift
-
-[mdss-openshift.yml](mdss-openshift.yml) deploys the chart on Red Hat OpenShift. First create, in the namespace you deploy into, the service account used by the components that cannot run under the default restricted SCC:
-
-```
-oc create sa mdss -n <namespace>
-oc adm policy add-scc-to-user privileged -z mdss -n <namespace>
-helm install my-mdss <path_to_chart> -n <namespace> -f mdss-openshift.yml
-```
-
-Most services run under the restricted SCC as an arbitrary UID; the example disables the two root-only startup steps for them (`EXPOSE_LOCALHOST_ENABLED: "false"`, `ROTATELOGS_ENABLED: "false"`, so logs go to stdout only). The API gateway, licensing service, webclient and Redis run as root and PostgreSQL as its own user (UID 999) through the `mdss` service account. It also points the webclient's nginx resolver at the OpenShift DNS service.
-
-With the `smb` module, the SMB sidecar also runs on the `mdss` service account, as root with `CAP_SYS_ADMIN` and the SELinux type `spc_t`, so it can mount shares with the kernel's CIFS client; this is why the account needs the `privileged` SCC. For NetApp, add the address MDSS connects from to the SVM's Vscan scanner pool, otherwise ONTAP refuses access to the `ONTAP_ADMIN$` share. On FIPS-enabled clusters, or where `privileged` is not allowed, use the unprivileged SMB sidecar that `mdss-openshift.yml` shows commented out
+For OpenShift, use `mdss-openshift.yml` instead; see [OpenShift deployment](#openshift-deployment).
 
 ### Licensing
 

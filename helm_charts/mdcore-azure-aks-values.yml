@@ -64,16 +64,43 @@ core_components:
 core_ingress:
   host: <APP_NAMESPACE>-mdcore.k8s
 
-## Optional Gateway API example (Application Gateway for Containers / azure-alb-external).
-## AGIC does not implement Gateway API — stay on Ingress for AGIC.
+## Optional: expose MD Core through the Gateway API instead of the Service/Ingress above, using
+## Azure Application Gateway for Containers (AGC). Off by default - uncommenting this replaces the
+## Ingress path entirely (exposure.mode is the only switch since 5.24.0).
+##
+## Azure has two L7 products and only one speaks Gateway API:
+##   * Application Gateway for Containers (AGC)       -> Gateway API, the block below
+##   * Application Gateway + AGIC (appgw.ingress.*)   -> Ingress ONLY; AGIC does not implement
+##     the Gateway API, so keep exposure.mode: ingress if you are on AGIC.
+##
+## Validated on AKS 1.36.5 with the ALB Controller AKS add-on and MD Core 5.24.0.
+## The full recipe, with every prerequisite and the failure modes that are easy to misread, is in
+## mdcore-gateway-azure-values.yml - read that before enabling this.
+##
+## Three things below are not optional:
+##   - gateway.annotations binds the Gateway to the AGC resource. AGC reads metadata annotations,
+##     NOT spec.infrastructure, so without these the Gateway is accepted and silently ignored.
+##   - extraPolicies: [] clears the chart's default Envoy ClientTrafficPolicy, which does not
+##     exist on AKS and otherwise fails the install.
+##   - hostnames: [] because the AGC frontend FQDN is only known after the Gateway is Programmed.
+#
 # exposure:
 #   mode: gateway
 #   gateway:
-#     mode: shared
-#     gatewayName: shared-gateway
+#     mode: dedicated
+#     className: azure-alb-external     # azure-alb-internal for a private frontend
+#     name: core-gateway
+#     annotations:
+#       alb.networking.azure.io/alb-name: alb-mdcore
+#       alb.networking.azure.io/alb-namespace: alb-infra
 #   defaults:
-#     hostnames:
-#       - <APP_NAMESPACE>-mdcore.k8s
+#     hostnames: []
+#     service: md-core
+#     port: 8008
+#     tls:
+#       mode: None                      # Terminate works natively with a kubernetes.io/tls Secret;
+#       secret: mdcore-tls              # providerManaged is NOT supported on AGC
+#   extraPolicies: []
 
 # enable TLS
 # md-core:

@@ -1,0 +1,210 @@
+## Example: MD Core behind Azure Application Gateway for Containers (AGC), provisioned through the
+## Gateway API by the ALB Controller - dedicated Gateway.
+##
+## Validated on AKS 1.36.5 (eastus) with the ALB Controller AKS add-on, the AKS-managed Gateway API
+## installation and MD Core 5.24.0: MD Core served through AGC over HTTP and HTTPS with no Ingress
+## object present, 23/23 end-to-end checks including an EICAR scan. See the "Azure (Application
+## Gateway for Containers)" part of the Gateway API section in mdcore-README.md.
+##
+## Azure has TWO L7 products and only one of them speaks Gateway API:
+##   * Application Gateway for Containers (AGC) - this file. Gateway API native.
+##   * Application Gateway + AGIC (appgw.ingress.kubernetes.io/* annotations) - Ingress ONLY.
+##     AGIC does not implement the Gateway API. Stay on exposure.mode: ingress for AGIC.
+##
+## Prerequisites (all of them; the chart installs none of them):
+##
+##   # 1. Providers and the two preview features. Registration is subscription-wide and
+##   #    asynchronous - `az aks create` fails with an unhelpful error if you race it.
+##   az provider register --namespace Microsoft.ServiceNetworking
+##   az provider register --namespace Microsoft.NetworkFunction
+##   az provider register --namespace Microsoft.Network
+##   az feature register --namespace Microsoft.ContainerService --name ApplicationLoadBalancerPreview
+##   az feature register --namespace Microsoft.ContainerService --name ManagedGatewayAPIPreview
+##   az provider register --namespace Microsoft.ContainerService   # re-register to propagate
+##   az extension add --name alb && az extension add --name aks-preview
+##
+##   # 2. A cluster with BOTH add-ons. Azure CNI (or CNI overlay) and workload identity are
+##   #    hard requirements. Use the ADD-ON, not the Helm install - see the permissions note below.
+##   az aks create -g <RG> -n <CLUSTER> \
+##     --network-plugin azure --network-plugin-mode overlay \
+##     --enable-oidc-issuer --enable-workload-identity \
+##     --enable-gateway-api --enable-application-load-balancer
+##
+##   # 3. An ApplicationLoadBalancer CR naming a delegated subnet. The add-on creates the subnet
+##   #    (`aks-appgateway`, delegated to Microsoft.ServiceNetworking/trafficControllers) in the
+##   #    node resource group; it does NOT create this CR.
+##   SUBNET_ID=$(az network vnet list -g MC_<RG>_<CLUSTER>_<LOC> \
+##     --query "[0].subnets[?name=='aks-appgateway'].id | [0]" -o tsv)
+##   kubectl create namespace alb-infra
+##   kubectl apply -f - <<YAML
+##   apiVersion: alb.networking.azure.io/v1
+##   kind: ApplicationLoadBalancer
+##   metadata:
+##     name: alb-mdcore
+##     namespace: alb-infra
+##   spec:
+##     associations:
+##     - $SUBNET_ID
+##   YAML
+##
+##   # 4. Wait for it properly - see the readiness note below.
+##   kubectl -n alb-infra get applicationloadbalancer alb-mdcore \
+##     -o jsonpath='{.status.conditions[?(@.type=="Deployment")].reason}'   # want: Ready
+##
+## helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-gateway-azure-values.yml \
+##   --set mdcore_license_key=<KEY>
+##
+## ---------------------------------------------------------------------------------------------
+## PERMISSIONS - why the add-on and not the Helm chart.
+##
+## The documented Helm install of ALB Controller requires you to create a user-assigned managed
+## identity and grant it three roles (AppGw for Containers Configuration Manager on the resource
+## group, Network Contributor on the association subnet, Reader). Creating role assignments needs
+## Owner or User Access Administrator; a plain **Contributor cannot do it** -
+## Microsoft.Authorization/*/Write is in Contributor's NotActions, so `az role assignment create`
+## is refused and the controller comes up unable to program anything.
+##
+## The AKS add-on has the AKS resource provider create the identity, its federated credential, the
+## role assignments and the delegated subnet on your behalf, so Contributor is enough. Both add-on
+## features are in preview.
+##
+## DO NOT apply the upstream Gateway API CRDs by hand. --enable-gateway-api installs an
+## AKS-managed Gateway API, and a manual `standard-install.yaml` apply collides with it. This is
+## the inverse of the Envoy Gateway / NGF recipes, where you must install the CRDs yourself.
+## ---------------------------------------------------------------------------------------------
+
+mdcore_license_key: <SET_LICENSE_KEY_HERE>   # A valid license key, **this value is mandatory**
+
+core_components:
+  md-core:
+    name: md-core
+    service_type: ClusterIP           # gateway mode: AGC reaches the pods directly
+    sessionAffinity: ClientIP         # see the session-affinity note at the end of this file
+
+exposure:
+  mode: gateway
+  gateway:
+    ## Dedicated, not shared: the chart only renders metadata annotations onto a Gateway it owns,
+    ## and those annotations are the ONLY way to bind the Gateway to the AGC resource.
+    mode: dedicated
+    className: azure-alb-external     # azure-alb-internal for a private frontend (see below)
+    name: core-gateway
+
+    ## REQUIRED, and the whole reason dedicated mode works on Azure. Needs chart 5.24.2 or newer:
+    ## exposure.gateway.annotations does not exist before that, and an older chart silently renders
+    ## a Gateway with no annotations at all, which AGC accepts and then ignores.
+    ## AGC binds a Gateway to its Application Gateway for Containers resource through
+    ## Gateway.metadata.annotations.
+    ## Note this is NOT exposure.gateway.infrastructure: ALB Controller never reads
+    ## spec.infrastructure, so a Gateway configured there is accepted and then simply ignored.
+    annotations:
+      alb.networking.azure.io/alb-name: alb-mdcore        # the ApplicationLoadBalancer CR
+      alb.networking.azure.io/alb-namespace: alb-infra    # ...and its namespace
+
+    ## "Bring your own" deployment instead: point at an existing AGC resource by ARM id and name
+    ## the frontend explicitly, rather than letting ALB Controller create them.
+    # annotations:
+    #   alb.networking.azure.io/alb-id: /subscriptions/<SUB>/resourceGroups/<RG>/providers/Microsoft.ServiceNetworking/trafficControllers/<ALB>
+    # addresses:
+    #   - type: alb.networking.azure.io/alb-frontend
+    #     value: <frontend-name>
+
+  defaults:
+    ## Empty on purpose. The AGC frontend FQDN (<hash>.<hash>.alb.azure.com) is only known after
+    ## the Gateway is Programmed, so it cannot be written here before the first install. With no
+    ## hostnames the HTTPRoute matches any Host and the frontend works immediately.
+    ## Set a real hostname once you have a CNAME pointing at the FQDN - a hostname that does not
+    ## match what the client sends returns 404 at the frontend.
+    hostnames: []
+    service: md-core
+    port: 8008
+    tls:
+      mode: None                      # see the TLS section below
+      secret: mdcore-tls
+
+  ## REQUIRED. The chart's default extraPolicies is an Envoy Gateway ClientTrafficPolicy, and
+  ## gateway.envoyproxy.io does not exist on an AKS cluster, so leaving it set makes `helm install`
+  ## fail with "no matches for kind ClientTrafficPolicy".
+  ##
+  ## Nothing is needed in its place: unlike Envoy Gateway (400) and NGINX Gateway Fabric (header
+  ## silently dropped), AGC forwards MD Core's `need_session_cookie` login header unchanged.
+  ## Verified with a no-header control - the cookie appears only when the header is sent.
+  extraPolicies: []
+
+## TLS
+## ---
+## `tls.mode: Terminate` WORKS on AGC with no escape hatch, and unlike AWS ALBC you really do
+## bring your own Secret: AGC requires listener certificates to be Kubernetes Secrets (Azure Key
+## Vault through the Secrets Store CSI driver is explicitly unsupported), which is exactly what
+## the chart's certificateRefs points at.
+##
+##   kubectl -n <ns> create secret tls mdcore-tls --cert=tls.crt --key=tls.key
+##
+## then set:
+##   exposure.defaults.tls.mode: Terminate
+##   exposure.defaults.tls.secret: mdcore-tls
+##
+## Verified end to end: AGC served the exact certificate from the Secret, and MD Core answered
+## /readyz, /stat/engines (18/18 production) and the web UI over HTTPS, with `POST /login`
+## returning its `Secure` session cookie.
+##
+## AGC allows only ports 80 and 443 on a listener, which is precisely what this chart renders.
+## Turning HTTPS on does not turn HTTP off - the :80 listener is always rendered.
+##
+## `tls.mode: providerManaged` is NOT supported on AGC and fails in a way that is easy to misread:
+##
+##   listener https: Accepted=True, Programmed=False
+##     "Failed to update Application Gateway for Containers resource. Error: failed to process
+##      request; try again or create a support case for more details"
+##   listener http:  Programmed=False      <- the WORKING listener goes down with it
+##
+## The error names nothing actionable, it fails the whole Gateway rather than just the HTTPS
+## listener, and AGC keeps serving the last good configuration throughout - :80 and :443 both
+## stayed 200 during the failure - so a rejected change looks exactly like a working deployment.
+## The only signal is .status. Reverting to Terminate recovers both listeners with no cleanup.
+## Use Terminate.
+##
+## Consequence of leaving tls.mode at None: MD Core issues its session cookie with `Secure`, which
+## browsers refuse to store over plain http://, so an HTTP-only frontend serves the REST API fine
+## but cannot complete a browser login. Turn TLS on if the web UI must be usable.
+
+## Readiness - two signals that lie
+## -------------------------------
+## 1. The ApplicationLoadBalancer CR's Deployment condition reports `status: True` while its
+##    `reason` is still `InProgress`, so `kubectl get applicationloadbalancer` prints
+##    "DEPLOYMENT True" minutes before anything works. Gate on `reason: Ready`. The slow part is
+##    the subnet association (~5-7 min), not the parent resource.
+## 2. The Gateway's status.addresses is populated one reconcile BEFORE Programmed=True. An
+##    assigned FQDN is not a readiness signal here - wait for the Programmed condition.
+
+## Private frontend
+## ----------------
+## The AKS recipe (mdcore-azure-aks-values.yml) restricts access with an internal LoadBalancer
+## (service.beta.kubernetes.io/azure-load-balancer-internal). The Gateway API equivalent is the
+## GatewayClass, not an annotation: set className: azure-alb-internal above. A private frontend
+## has no public IP and is reached through approved private endpoints.
+
+## Session affinity
+## ----------------
+## Not a Gateway API field on AGC. The `sessionAffinity: ClientIP` above acts on the Service, which
+## AGC bypasses when it sends traffic to pods. For affinity at the frontend, emit a
+## BackendLoadBalancingPolicy through exposure.extraPolicies, targeting the md-core Service:
+#
+# exposure:
+#   extraPolicies:
+#     - apiVersion: alb.networking.azure.io/v1
+#       kind: BackendLoadBalancingPolicy
+#       metadata:
+#         name: mdcore-affinity
+#       spec:
+#         targetRef:
+#           group: ""
+#           kind: Service
+#           name: md-core
+#         sessionAffinity:
+#           affinityType: application-cookie
+
+## The ApplicationLoadBalancer CR can also be managed by Helm through extraPolicies instead of
+## being applied by hand, if you want its lifecycle tied to the release. It is shown as a plain
+## manifest in the prerequisites above because that is how the setup was validated, and because
+## deleting the release would then delete the AGC resource with it.

@@ -1,24 +1,6 @@
 
 
 mdss_components:
-  mongodb:
-    resources:
-      requests:
-        memory: "2Gi"
-        cpu: "0.5"
-      limits:
-        memory: "4.0Gi"
-        cpu: "2.000"
-
-  mongomigrations:
-    resources:
-      requests:
-        memory: "0.125Gi"
-        cpu: "0.010"
-      limits:
-        memory: "0.5Gi"
-        cpu: "0.100"
-
   rabbitmq:
     resources:
       requests:
@@ -73,6 +55,15 @@ mdss_components:
         memory: "1.5Gi"
         cpu: "0.100"
 
+  configurationservice:
+    resources:
+      requests:
+        memory: "0.25Gi"
+        cpu: "0.010"
+      limits:
+        memory: "1.5Gi"
+        cpu: "0.100"
+
   jobdispatcher:
     resources:
       requests:
@@ -81,24 +72,6 @@ mdss_components:
       limits:
         memory: "0.5Gi"
         cpu: "0.100"
-
-  securitychecklistservice:
-    resources:
-      requests:
-        memory: "0.125Gi"
-        cpu: "0.010"
-      limits:
-        memory: "0.5Gi"
-        cpu: "0.100"
-
-  loadbalancerservice:
-    resources:
-      requests:
-        memory: "0.25Gi"
-        cpu: "0.100"
-      limits:
-        memory: "1.5Gi"
-        cpu: "0.500"
 
   loggingservice:
     resources:

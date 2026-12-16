@@ -78,17 +78,27 @@ core_ingress:
   host: <APP_NAMESPACE>-mdcore.k8s
   class: gce
 
-## Optional Gateway API example — see mdcore-gcloud-values.yml.
+## Optional Gateway API example (GKE Gateway controller), off by default.
+## Full recipe, with prerequisites and the TLS rules: mdcore-gateway-gcloud-values.yml.
+## Switching to this replaces the core_ingress block above, and md-core should become ClusterIP:
+## in gateway mode the load balancer reaches Pods through a NEG.
 # exposure:
 #   mode: gateway
 #   gateway:
 #     mode: dedicated
-#     className: gke-l7-global-external-managed
+#     className: gke-l7-global-external-managed   # gke-l7-rilb for an internal LB
 #   defaults:
-#     hostnames:
-#       - <APP_NAMESPACE>-mdcore.k8s
+#     hostnames: []        # empty accepts any Host; a mismatched hostname 404s at the LB
 #     tls:
-#       mode: providerManaged
+#       mode: Terminate    # your own Kubernetes TLS Secret - validated on GKE
+#       secret: mdcore-tls
+#   extraPolicies: []      # REQUIRED: gateway.envoyproxy.io does not exist on GKE
+#
+## Google Certificate Manager binds in two places, NEITHER being tls.options on a global Gateway:
+##   global   (gke-l7-global-external-managed): exposure.gateway.annotations
+##              networking.gke.io/certmap: mdcore-cert-map        # chart 5.24.2+
+##   regional (gke-l7-regional-external-managed, gke-l7-rilb): tls.mode providerManaged +
+##              tls.options networking.gke.io/cert-manager-certs: <cert>,<cert>
 
 # enable TLS
 # md-core:

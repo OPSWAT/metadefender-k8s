@@ -161,7 +161,7 @@ exposure:
     hostnames:
       - <APP_NAMESPACE>-mdcore.k8s
     tls:
-      mode: Terminate          # or Passthrough | providerManaged | None
+      mode: Terminate          # None | Terminate | providerManaged
       secret: mdcore-tls
 
 # Shared - HTTPRoute only, attach to an existing Gateway
@@ -175,7 +175,30 @@ exposure:
       - <APP_NAMESPACE>-mdcore.k8s
 ```
 
-`tls.mode: providerManaged` emits an HTTPS listener **without** `certificateRefs` (ACM ARN / GKE certificate map). For a TLS Secret in another namespace, the Gateway owner must apply a `ReferenceGrant` in that Secret's namespace (see the Gateway API docs); this chart does not create cross-namespace grants.
+**`tls.mode` values** (dedicated mode only - in shared mode the Gateway, and therefore its TLS, belongs to whoever owns that Gateway):
+
+| `tls.mode` | Listeners rendered | Certificate comes from |
+| --- | --- | --- |
+| `None` (default) | HTTP `:80` | - |
+| `Terminate` | HTTP `:80` + HTTPS `:443` | `tls.secret` (a `kubernetes.io/tls` Secret you create) |
+| `providerManaged` | HTTP `:80` + HTTPS `:443` | the Gateway implementation, named by `tls.options` |
+
+`Passthrough` is **rejected by the chart**. A Passthrough listener hands raw TLS to the backend, which only a `TLSRoute` can route - that type is in the Gateway API *experimental* channel and this chart renders an `HTTPRoute` - and MD Core serves plain HTTP on `8008`, so it cannot terminate TLS itself.
+
+`tls.mode: providerManaged` requires a non-empty `tls.options` (a GKE *global* certificate map is not a listener option - see the GKE tab), because the Gateway API rejects a `Terminate` listener that carries neither `certificateRefs` nor `options`:
+
+```yaml
+exposure:
+  defaults:
+    tls:
+      mode: providerManaged
+      options:
+        networking.gke.io/cert-manager-certs: mdcore-cert   # GKE regional Gateway: Certificate Manager certificate(s)
+```
+
+Turning on HTTPS does **not** turn off HTTP: the `:80` listener is always rendered, so redirect or block it at the Gateway if plaintext is unacceptable.
+
+For a TLS Secret in another namespace, the Gateway owner must apply a `ReferenceGrant` in that Secret's namespace (see the Gateway API docs); this chart does not create cross-namespace grants.
 
 **Upgrading from a release that used `core_ingress.enabled` / `core_route.enabled`:** those flags are gone. Set `exposure.mode: ingress` (or `route`) instead.
 
@@ -214,7 +237,289 @@ Two prerequisites that are easy to miss with Envoy Gateway:
 
 **Browser login needs TLS.** MD Core issues its session cookie with the `Secure` attribute, and browsers refuse to store a `Secure` cookie over plain `http://`. An HTTP-only listener (`tls.mode: None`, the shared example's default) is fine for REST clients but will not complete a web-UI login — use `tls.mode: Terminate` with an HTTPS listener on the Gateway for that.
 
-**Documented gaps:** OpenShift router-generated hostname has no Gateway equivalent (keep Route); session stickiness under multi-replica / KEDA is implementation-specific (often `extraPolicies` or experimental Gateway API channel).
+**NGINX Gateway Fabric:** see `mdcore-gateway-nginx-values.yml` (shared Gateway; GatewayClass depends on your NGF install). The chart's default `extraPolicies` is an Envoy `ClientTrafficPolicy`, which NGF cannot serve — the recipe replaces it with the NGF equivalent rather than clearing it.
+
+> **Required for the web UI behind NGF.** NGINX **silently drops** any request header whose
+> name contains underscores (`underscores_in_headers` defaults to `off`), and the MD Core
+> login API takes the `need_session_cookie` header — so `POST /login` never receives it and
+> the UI cannot log in. Unlike Envoy, which answers 400 at the proxy, nothing is rejected:
+> the request reaches MD Core with the header missing. The REST API is unaffected unless a
+> client sends underscore headers, and the dashed spelling is ignored by MD Core, so renaming
+> is not a workaround. `mdcore-gateway-nginx-values.yml` ships the fix in
+> `exposure.extraPolicies`:
+>
+> ```yaml
+> exposure:
+>   extraPolicies:
+>     - apiVersion: gateway.nginx.org/v1alpha1
+>       kind: SnippetsPolicy
+>       metadata:
+>         name: mdcore-allow-underscore-headers
+>       spec:
+>         targetRefs:
+>           - group: gateway.networking.k8s.io
+>             kind: Gateway
+>             name: nginx-gateway     # must match your Gateway's name
+>         snippets:
+>           - context: http.server
+>             value: "underscores_in_headers on;"
+> ```
+
+Three prerequisites that are easy to miss with NGF:
+
+- **Snippets are off by default.** `SnippetsPolicy` and `SnippetsFilter` are only registered when NGF is installed with `--set nginxGateway.snippets.enable=true` (or `--snippets` on the `nginx-gateway` container plus the matching RBAC rules). Without it the CRD is absent and `helm install` fails with `no matches for kind "SnippetsPolicy"`.
+- **The policy must share the Gateway's namespace.** `SnippetsPolicy` only attaches to Gateways in its own namespace, and the chart renders `extraPolicies` into the release namespace. If the Gateway lives elsewhere (`exposure.gateway.gatewayNamespace`), apply the policy in that namespace by hand instead of through `extraPolicies`.
+- **NGF does not validate snippet contents.** A bad directive makes NGF roll back to the last valid configuration instead of surfacing an error on the resource, so confirm with `kubectl logs` on the `nginx-gateway` pod after applying.
+
+**Istio:** see `mdcore-gateway-istio-values.yml` (shared Gateway; GatewayClass `istio`). The chart's default `extraPolicies` is an Envoy Gateway `ClientTrafficPolicy`, which Istio does not serve — the recipe **clears** it (`extraPolicies: []`). Leaving it set makes `helm install` fail with `no matches for kind "ClientTrafficPolicy"`.
+
+Install the prerequisites with the `helm` CLI; Istio's Gateway API support is built into istiod and needs no extra component:
+
+```
+kubectl apply -f "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/standard-install.yaml"
+helm install istio-base istio/base   --version 1.30.8 -n istio-system --create-namespace
+helm install istiod     istio/istiod --version 1.30.8 -n istio-system --wait
+```
+
+Creating a `Gateway` with `gatewayClassName: istio` makes istiod deploy the data plane for it automatically (a `<gateway-name>-istio` Deployment and Service in the Gateway's namespace) — there is no separate controller install as with NGF.
+
+> **No underscore-header workaround is needed with Istio.** This is the one implementation of
+> the three where the MD Core web UI works through the Gateway untouched. Istio's data plane is
+> Envoy, but Istio leaves `headers_with_underscores_action` at Envoy's `ALLOW` default instead
+> of overriding it to `RejectRequest` the way Envoy Gateway does, so the `need_session_cookie`
+> login header reaches MD Core unchanged and `POST /login` returns its `Set-Cookie`. Verified
+> end to end on 2026-11-12 (Istio 1.30.8, Gateway API v1.6.3, MD Core 5.24.0): the cookie was
+> present through the Gateway and absent only in the no-header control.
+
+Two Istio-specific notes:
+
+- **Session stickiness is not a Gateway API field here.** Istio does not implement the Gateway API session-persistence fields, so emit a `networking.istio.io/v1` `DestinationRule` against the backing Service (a commented example is in the recipe) rather than expecting a portable chart key.
+- **`Programmed=False` with `AddressNotAssigned` is a load-balancer problem, not an Istio one.** On a cluster with no LoadBalancer allocator (plain minikube, kind) the generated Service stays `<pending>` and the Gateway never reports `Programmed`, although routing already works via the NodePort. Run `minikube tunnel`, or install MetalLB, to get an address assigned.
+
+**AWS (ALB / AWS Load Balancer Controller):** see `mdcore-gateway-aws-values.yml` (dedicated Gateway; GatewayClass bound to `gateway.k8s.aws/alb`, conventionally named `alb`). The chart's default `extraPolicies` is an Envoy Gateway `ClientTrafficPolicy`, which ALBC does not serve — the recipe **clears** it (`extraPolicies: []`). No underscore-header workaround is needed: the ALB forwards `need_session_cookie` unchanged.
+
+Validated on EKS **1.37** with ALBC v3.6.3, Gateway API CRDs v1.6.3 and MD Core 5.24.0 — MD Core served through an ALB with no Ingress object present, re-verified end to end after an in-place control-plane upgrade from 1.34 through 1.37 (Gateway, HTTPRoute, GatewayClass and the ALB all survived unchanged).
+
+The underscore-header behaviour was measured, not assumed: `POST /login` through the ALB with the `need_session_cookie` header returns `Set-Cookie: session_id_ometascan=…; Secure; HttpOnly; SameSite=Lax`, and the same request without the header returns no cookie. The ALB passes the header through untouched.
+
+**Gap: the two ALB Ingress annotations have no portable Gateway API field.** On ALBC they are typed CRD fields rather than annotations, so there is nothing for a chart key to map onto:
+
+| Ingress annotation (`exposure.mode: ingress`) | ALBC Gateway API equivalent |
+| --- | --- |
+| `alb.ingress.kubernetes.io/scheme` | `LoadBalancerConfiguration.spec.scheme` |
+| `alb.ingress.kubernetes.io/target-type` | `TargetGroupConfiguration.spec.defaultConfiguration.targetType` |
+
+Both are reached through `Gateway.spec.infrastructure.parametersRef` — group `gateway.k8s.aws`, served at `v1` and `v1beta1`, namespaced. **The chart deliberately exposes no portable keys for these**, and none are planned: a `scheme:` or `targetType:` key in `values.yaml` would be meaningful on exactly one implementation. Use the existing `exposure.gateway.infrastructure.parametersRef` escape hatch, which is rendered only on a Gateway the chart owns (`gateway.mode: dedicated`):
+
+```yaml
+exposure:
+  mode: gateway
+  gateway:
+    mode: dedicated
+    className: alb
+    infrastructure:
+      parametersRef:
+        group: gateway.k8s.aws
+        kind: LoadBalancerConfiguration
+        name: mdcore-alb      # must be in the same namespace as the Gateway
+```
+
+> **Every item below produces a setup that looks healthy and simply does not route** — no pod error,
+> no event, no Helm failure. They are the difference between a working ALB and an hour of staring
+> at a provisioned load balancer that answers nothing.
+>
+> 1. **The Gateway API controllers are off unless the CRDs were there first.** ALBC decides at
+>    startup whether to run them, and the `ALBGatewayAPI` / `NLBGatewayAPI` gates were observed off
+>    on a v3.6.3 install. Installed before the `gateway.k8s.aws` CRDs exist, the controller comes up
+>    healthy and ignores every Gateway and HTTPRoute. Apply the CRDs first and set the gate
+>    explicitly: `--set controllerConfig.featureGates.ALBGatewayAPI=true`.
+> 2. **The ALBC Helm chart ships zero CRDs.** `helm template --include-crds` emits none. The
+>    `gateway.k8s.aws` types are a separate apply from
+>    `config/crd/gateway/gateway-crds.yaml` in the controller repository, on top of the upstream
+>    Gateway API standard channel.
+> 3. **A `TargetGroupConfiguration` carries `spec.targetReference` *or* is referenced as a
+>    `defaultTargetGroupConfiguration` — never both.** The validated recipe uses the first shape,
+>    pointing at the `md-core` Service. Getting it wrong leaves the Gateway at
+>    `Accepted=False (Invalid)`, visible *only* in `.status.conditions`. It looks exactly like an ALB
+>    that is slow to come up.
+> 4. **`targetType: ip` is required, not a preference.** ALBC infers `instance`, which needs a
+>    NodePort Service — but in gateway mode `md-core` is ClusterIP. Left at the default, the ALB
+>    provisions with no targets.
+> 5. **`extraPolicies: []` is mandatory.** `gateway.envoyproxy.io` does not exist on an ALBC cluster,
+>    so the chart's Envoy default fails the render outright with
+>    `no matches for kind "ClientTrafficPolicy"`.
+> 6. **Subnet discovery needs tags.** ALBC looks for `kubernetes.io/role/elb`. On an account where
+>    those tags are missing or shared, name the subnets explicitly with
+>    `LoadBalancerConfiguration.spec.loadBalancerSubnets` instead of tagging them.
+> 7. **The first request through a freshly programmed Gateway fails.** The ALB's DNS name resolves
+>    before its listener accepts connections, so attempt 1 is a connection refused (curl exit 7,
+>    `000`) and attempt 2 succeeds. Same warm-up requirement as the other implementations, different
+>    cause — retry before concluding anything is wrong.
+
+**TLS on ALBC works, but only with an ACM certificate — the chart's `tls.secret` is ignored.** ALBC never reads `certificateRefs`; it resolves the certificate by **ACM discovery from the route hostname**. You therefore cannot bring your own Kubernetes TLS Secret through this chart on ALBC, but HTTPS itself is fully supported.
+
+Verified end to end on the live cluster: with an ACM certificate whose domain matched the hostname, ALBC created the HTTPS `:443` listener and attached the discovered certificate automatically (`Gateway Accepted=True`), and MD Core served `/readyz`, `/stat/engines` (18/18 active) and the web UI over HTTPS. `POST /login` returned its `Secure` session cookie over HTTP/2 — so the **web UI is usable on an ALB**, which it is not over plain HTTP.
+
+To turn it on:
+
+1. Put a certificate in ACM whose domain matches the hostname you are going to serve — import your own, or request one for a domain you control.
+2. Set `exposure.defaults.hostnames` to that exact hostname.
+3. Set `exposure.defaults.tls.mode: Terminate`. `tls.secret` is required by the Gateway API schema but has no effect here.
+
+**With no matching ACM certificate the Gateway is rejected**, and the failure is easy to misread:
+
+| Chart config | Gateway `Accepted` | Controller error |
+| --- | --- | --- |
+| `tls.mode: Terminate`, `hostnames: []` | `False (Invalid)` | `No hostnames found for TLS cert discovery for listener … with protocol:port HTTPS:443` |
+| `tls.mode: Terminate`, hostname with no ACM cert | `False (Invalid)` | `no certificate found for host: <hostname>` |
+
+Three things to know about that failure:
+
+- **The condition hides the reason.** `Accepted=False` carries only `Check Gateway Events for more information.` The real message is in the Gateway's events (`FailedBuildModel`) and the controller log — nowhere else.
+- **It is invisible from outside.** While `Accepted=False` the ALB keeps serving the *last good model*: `/readyz` stayed `200` throughout and no `:443` listener was ever created. A rejected TLS change looks exactly like a working deployment that has quietly stopped reconciling.
+- **Recovery is clean.** Reverting to `tls.mode: None` returns the Gateway to `Accepted=True` with no manual cleanup.
+
+A certificate can also be named explicitly in `LoadBalancerConfiguration.spec.listenerConfigurations[].defaultCertificate` rather than discovered by hostname.
+
+`tls.mode: providerManaged` is a separate story: it rendered a Gateway the API server rejected in 5.24.0, and from 5.24.2 it renders correctly once `tls.options` is set. That does **not** make it the ALBC path, because ALBC selects certificates by matching ACM against the hostname rather than from listener options. It was not validated on ALBC — use `Terminate` with an ACM certificate.
+
+Left at `tls.mode: None` the ALB serves plain HTTP: fine for REST clients, but the `Secure` session cookie means a browser will not complete a web-UI login.
+
+Two more ALBC notes:
+
+- **The HTTPRoute hostname becomes a Host-header match** in the ALB listener rule. Point a CNAME at the ALB's DNS name, or the request must carry that Host header — hitting the ALB's own name with the recipe's placeholder hostname returns 404 from the ALB, not from MD Core.
+- **Session stickiness is a target-group attribute**, not a Gateway API field: `stickiness.enabled` under `TargetGroupConfiguration.spec.defaultConfiguration.targetGroupAttributes`.
+
+**Azure (Application Gateway for Containers):** see `mdcore-gateway-azure-values.yml` (dedicated Gateway; GatewayClass `azure-alb-external`, or `azure-alb-internal` for a private frontend). The chart's default `extraPolicies` is an Envoy Gateway `ClientTrafficPolicy`, which AKS cannot serve — the recipe **clears** it (`extraPolicies: []`). Leaving it set makes `helm install` fail with `no matches for kind "ClientTrafficPolicy"`.
+
+**Azure has two L7 products and only one speaks Gateway API.** Application Gateway for Containers (AGC) is Gateway API native. Application Gateway driven by AGIC (`appgw.ingress.kubernetes.io/*` annotations) is **Ingress only** — AGIC does not implement the Gateway API at all, so there is no migration for it: keep `exposure.mode: ingress`.
+
+Mapping from the Ingress/Service path used by `mdcore-azure-aks-values.yml`:
+
+| Today (`exposure.mode: ingress` / Service) | AGC Gateway API equivalent |
+| --- | --- |
+| `service.beta.kubernetes.io/azure-load-balancer-internal: "true"` | `exposure.gateway.className: azure-alb-internal` (private frontend, reached through approved private endpoints) |
+| `sessionAffinity: ClientIP` on the Service | `BackendLoadBalancingPolicy` via `exposure.extraPolicies` — not a portable chart key, and the Service-level setting does not apply because AGC sends traffic straight to pods |
+| `appgw.ingress.kubernetes.io/*` (AGIC) | **none** — AGIC does not implement Gateway API |
+| TLS certificate | `tls.mode: Terminate` + `tls.secret`, a `kubernetes.io/tls` Secret (Key Vault via the Secrets Store CSI driver is unsupported by AGC) |
+
+**Install ALB Controller as the AKS add-on, not with Helm.** The Helm path makes *you* create a managed identity and three role assignments; that needs Owner or User Access Administrator, and a plain **Contributor cannot do it** (`Microsoft.Authorization/*/Write` is in Contributor's NotActions). The add-on has the AKS resource provider create the identity, its federated credential, the role assignments and the delegated `aks-appgateway` subnet instead:
+
+```
+az aks create -g <RG> -n <CLUSTER> \
+  --network-plugin azure --network-plugin-mode overlay \
+  --enable-oidc-issuer --enable-workload-identity \
+  --enable-gateway-api --enable-application-load-balancer
+```
+
+Both add-on features are in preview and need `ApplicationLoadBalancerPreview` and `ManagedGatewayAPIPreview` registered first. **Do not apply the upstream Gateway API CRDs by hand** — `--enable-gateway-api` installs an AKS-managed Gateway API and a manual `standard-install.yaml` apply collides with it. This is the inverse of the Envoy Gateway and NGF recipes.
+
+The chart does not create the `ApplicationLoadBalancer` custom resource; AGC has no Gateway until one exists. See the recipe for the manifest.
+
+> **No underscore-header workaround is needed with AGC**, the same as Istio. AGC forwards the
+> `need_session_cookie` login header unchanged, so `POST /login` returns its `Set-Cookie` and the
+> web UI works through the Gateway untouched. Verified on 2026-11-17 (AKS 1.36.5, ALB Controller
+> add-on, MD Core 5.24.0) with a no-header control: the cookie was present only when the header
+> was sent. Browser login still needs TLS — the cookie carries `Secure`.
+
+Three Azure-specific notes:
+
+- **Bind the Gateway with `exposure.gateway.annotations` (chart 5.24.2+), not `infrastructure`.** AGC attaches a Gateway to its AGC resource through `Gateway.metadata.annotations` (`alb.networking.azure.io/alb-name` and `alb-namespace`, or `alb-id` for a bring-your-own deployment). ALB Controller never reads `spec.infrastructure`, so a Gateway configured there is accepted and then silently ignored. A bring-your-own frontend is named through `exposure.gateway.addresses`.
+- **`tls.mode: providerManaged` is not supported, and fails invisibly.** The listener reports `Accepted=True` but `Programmed=False` with an opaque *"failed to process request; try again or create a support case"*, and it takes the whole Gateway down with it — the working `http` listener drops to `Programmed=False` too. Meanwhile AGC keeps serving the last good configuration, so `:80` and `:443` both keep returning 200 and a rejected change looks exactly like a working deployment. The only signal is `.status`. Use `Terminate`; reverting recovers both listeners with no cleanup.
+- **Two readiness signals lie.** The `ApplicationLoadBalancer` CR reports `status: True` on its `Deployment` condition while `reason` is still `InProgress`, so `kubectl get applicationloadbalancer` prints `DEPLOYMENT True` minutes early — gate on `reason: Ready` (the slow part is the subnet association, ~5-7 min). And the Gateway's `status.addresses` is populated one reconcile *before* `Programmed=True`, so an assigned FQDN is not readiness. The frontend FQDN is only knowable after that, which is why the recipe ships `hostnames: []` — a hostname that does not match what the client sends returns 404.
+
+**Google Cloud (GKE Gateway):** see `mdcore-gateway-gcloud-values.yml` (dedicated Gateway; GatewayClass `gke-l7-global-external-managed`). The chart's default `extraPolicies` is an Envoy Gateway `ClientTrafficPolicy`, which GKE does not serve — the recipe **clears** it (`extraPolicies: []`). Leaving it set makes `helm install` fail with `no matches for kind "ClientTrafficPolicy"`.
+
+**There is no controller to install.** GKE's Gateway controller is part of the cluster; `--gateway-api=standard` turns it on and installs a **GKE-managed** copy of the upstream Gateway API CRDs. Do **not** apply `standard-install.yaml` by hand — it collides with the managed copy, the same as on AKS, and the inverse of the Envoy Gateway / NGF recipes.
+
+```
+gcloud container clusters create <CLUSTER> --zone <ZONE> \
+  --release-channel regular --gateway-api=standard --enable-ip-alias --disk-size=200
+# or on an existing cluster:
+gcloud container clusters update <CLUSTER> --zone <ZONE> --gateway-api=standard
+```
+
+Validated on GKE **1.36.4-gke.2377000** (us-central1-a, Regular channel) with the GKE-managed Gateway API (bundle **v1.6.0**, standard channel) and MD Core 5.24.0 — **23/23** end-to-end checks with a dedicated Gateway, TLS terminated by the load balancer from a Kubernetes Secret, and an EICAR scan returning `Infected`, with no Ingress object present.
+
+Mapping from the Ingress/Service path used by the `mdcore-gcloud-*` recipes:
+
+| Today (`exposure.mode: ingress` / Service) | GKE Gateway equivalent |
+| --- | --- |
+| `core_ingress.class: gce` | `exposure.gateway.className: gke-l7-global-external-managed` |
+| `kubernetes.io/ingress.class: gce-internal` | `exposure.gateway.className: gke-l7-rilb` (+ a proxy-only subnet) |
+| `kubernetes.io/ingress.global-static-ip-name` | `exposure.gateway.addresses: [{type: NamedAddress, value: <name>}]` — the Ingress-era `networking.gke.io/addresses` annotation is ignored by the Gateway controller |
+| `networking.gke.io/managed-certificates` + `ManagedCertificate` CRD | **none** — not supported by the Gateway controller. Use a TLS Secret, or Certificate Manager (see below) |
+| `service_type: LoadBalancer` on `md-core` | `ClusterIP` — the load balancer reaches Pods through a NEG, so an L4 Service LB is redundant |
+| `BackendConfig` health check | `HealthCheckPolicy` (`networking.gke.io/v1`) via `exposure.extraPolicies` — not needed by default, see below |
+| `sessionAffinity: ClientIP` on the Service | `GCPBackendPolicy` via `exposure.extraPolicies` — not a portable chart key, and the Service setting does not apply because traffic goes straight to Pods |
+
+**Choosing the class** — internal vs external is the GatewayClass here, not an annotation:
+
+| GatewayClass | Load balancer | Proxy-only subnet |
+| --- | --- | --- |
+| `gke-l7-global-external-managed` | global external Application LB (anycast VIP) | no |
+| `gke-l7-regional-external-managed` | regional external Application LB | **yes** |
+| `gke-l7-rilb` | regional **internal** Application LB | **yes** |
+| `gke-l7-gxlb` | global external, classic | no |
+
+> **Three things that fail with no Gateway error at all.**
+>
+> 1. **`md-core` stays `Pending` on default-sized nodes.** MD Core requests 60Gi of
+>    `ephemeral-storage` and GKE reserves over half the boot disk: on `e2-standard-8`/`pd-balanced`
+>    a 100 GB node offers only **~43.8 GiB** allocatable, a 200 GB node **~97.4 GiB**. The symptom is
+>    `0/2 nodes are available: 2 Insufficient ephemeral-storage`, while the Gateway programs
+>    happily with no healthy backend. Create nodes with `--disk-size=200`.
+> 2. **GatewayClasses appear minutes after the cluster is `RUNNING`.** On a fresh cluster
+>    `kubectl get gatewayclass` printed `No resources found` for roughly four minutes. A Gateway
+>    applied in that window is never reconciled. Wait for the four classes before installing.
+> 3. **`Programmed=True` is not "serving".** See the readiness note below.
+
+**TLS: `tls.mode: Terminate` with your own Kubernetes Secret works, and is the validated path.** Create the Secret and point the chart at it; the load balancer served exactly that certificate, and MD Core answered `/readyz`, `/stat/engines` (18/18 production) and the web UI over HTTPS, with `POST /login` returning its `Secure; HttpOnly; SameSite=Lax` cookie over HTTP/2 — so the **browser UI is usable**, which it is not over plain HTTP.
+
+**Certificate Manager binds in two different places depending on the Gateway's scope**, and this is the easiest thing on GKE to get wrong:
+
+| Scope | Where the certificate is named | Chart key |
+| --- | --- | --- |
+| **Global** (`gke-l7-global-external-managed`, `gke-l7-gxlb`) | `Gateway.metadata.annotations` → `networking.gke.io/certmap` | `exposure.gateway.annotations` (chart 5.24.2+) |
+| **Regional** (`gke-l7-regional-external-managed`, `gke-l7-rilb`) | listener `tls.options` → `networking.gke.io/cert-manager-certs` | `tls.mode: providerManaged` + `tls.options` |
+
+Note the regional key is `cert-manager-certs` and takes **certificates**, not a certificate **map**. GKE rejects a Gateway that carries the `certmap` annotation *and* `tls.certificateRefs`.
+
+Both placements were tested on the live cluster and GKE distinguishes them explicitly:
+
+| Placement | GKE's response |
+| --- | --- |
+| `certmap` in `tls.options` | `Error GWCER105: Listener "https" is invalid, err: invalid TLS option key "networking.gke.io/certmap"` — refused |
+| `certmap` in `metadata.annotations` | GKE resolves it: `EXTERNAL_RESOURCE_NOT_FOUND: ... certificateMaps/<map> ... was not found` — the annotation is read and acted on |
+
+Two things about that failure mode:
+
+- **A refused certificate change looks like a working deployment.** While `GWCER105` was being emitted, `.status.conditions` still reported `Programmed=True` from the last good model and the load balancer kept serving the previous certificate. The `Warning` event on the Gateway is the only signal — `kubectl describe gateway`, not `kubectl get gateway`.
+- **Recovery is clean.** Reverting to `tls.mode: Terminate` restored both listeners in about 100 seconds with no manual cleanup. While a bad change is pending, `Programmed` flips between `False` and absent.
+
+> **Gap — Certificate Manager on a *global* Gateway needs a listener with no certificate fields.**
+> Google's own global example carries the `certmap` annotation and an HTTPS listener with neither
+> `certificateRefs` nor `options`. The chart cannot render that today: `Terminate` always emits
+> `certificateRefs`, and `providerManaged` requires a non-empty `tls.options`. Setting the
+> annotation together with `Terminate` does reach the certificate map (the error above proves GKE
+> reads it), but it also leaves `certificateRefs` on the listener, which Google documents as
+> invalid. **Use a TLS Secret on a global Gateway, or use Certificate Manager on a regional
+> Gateway via `providerManaged`.** A fully validated global certmap path needs a chart change (a
+> TLS mode that renders an HTTPS listener with no certificate fields) and a Certificate Manager
+> map, which the validation project had no permission to create.
+
+> **No underscore-header workaround is needed on GKE**, the same as Istio and Azure AGC. The
+> Google Cloud load balancer forwards the `need_session_cookie` login header unchanged, so
+> `POST /login` returns its `Set-Cookie` and the web UI works through the Gateway untouched.
+> Measured with a no-header control: the cookie was present only when the header was sent.
+
+Three more GKE notes:
+
+- **Readiness: `Programmed=True` is necessary, not sufficient.** Adding the HTTPS listener to a live Gateway was measured going through two phases *after* the Gateway and both listeners reported `Programmed=True`: ~90s of connection failures (curl `000`), then ~80s of **HTTP 404**, then 200. The 404 phase looks exactly like an HTTPRoute hostname mismatch and is not one — retry for a few minutes. A freshly created HTTP listener was faster, answering 200 on the first attempt.
+- **Status can describe the previous generation.** Right after `helm upgrade`, `.status.listeners[].conditions[].observedGeneration` still lagged `.metadata.generation`, so an immediate status read describes the old configuration. Compare the two before trusting it.
+- **The NEG is automatic.** The GKE Gateway controller annotates the backing Service itself (`cloud.google.com/neg`) and creates the `ServiceNetworkEndpointGroup`; the recipe sets no NEG annotation. This requires a VPC-native (IP-alias) cluster.
+
+**Documented gaps:** OpenShift router-generated hostname has no Gateway equivalent (keep Route); session stickiness under multi-replica / KEDA is implementation-specific (often `extraPolicies` or experimental Gateway API channel); the two ALB Ingress annotations (`scheme`, `target-type`) have no portable chart key and are set through typed `gateway.k8s.aws` CRDs (see the AWS part above); AGIC (classic Application Gateway) does not implement the Gateway API, so Ingress stays the only path for it; Certificate Manager on a *global* GKE Gateway needs an HTTPS listener carrying neither `certificateRefs` nor `options`, which the chart cannot render today (see the GKE part above), and GKE's Gateway controller does not support the `ManagedCertificate` CRD at all.
 
 ## Operational Notes
 The entire deployment can be customized by overwriting the chart's default configuration values. Here are a few point to look out for when changing these values:
@@ -262,7 +567,7 @@ Example:
 helm upgrade --install my_mdcore ./helm_charts/mdcore \
   --set env.UPGRADE_DB=true \
   --set env.MDCORE_UPGRADE_FROM_DB_NAME=metadefender_core \
-  --set core_components.md-core.image=opswat/metadefendercore-debian:5.24.0
+  --set core_components.md-core.image=opswat/metadefendercore-debian:5.24.2
 ```
 
 When `env.UPGRADE_DB` is `false` (default), behaviour is unchanged — DB upgrade runs inside the main container on first start.
@@ -281,6 +586,29 @@ helm install mdcore ./mdcore -f mdcore-statefulset-values.yml   # with persisten
 ```
 
 A running workload cannot change kind in place, and a live StatefulSet rejects changes to `volumeClaimTemplates`: reinstall, or delete the old Deployment/StatefulSet first (`kubectl delete statefulset md-core --cascade=orphan` keeps the pods).
+
+## PodDisruptionBudget
+
+The chart renders a `PodDisruptionBudget` (`policy/v1`, `templates/pdb-template.yml`) for `md-core` so that voluntary disruptions (`kubectl drain`, cluster upgrades, autoscaler scale-down) never evict every replica at once. It works with both the Deployment and the opt-in StatefulSet.
+
+- **Only for multi-replica installs.** It is rendered when `core_components.md-core.replicas > 1`, or when `keda.enabled` is `true` and `keda.minReplicas > 1`. With a single replica no PDB is created, so a node drain is never blocked.
+- **The database is never covered.** `postgres-core` always runs one replica.
+- **Default:** `pdb.enabled: true`, `pdb.maxUnavailable: 1` — at most one `md-core` pod is evicted at a time. Set `pdb.minAvailable` (integer or percentage) instead if you prefer; when set, it takes precedence over `maxUnavailable` because a PDB accepts only one of the two.
+
+| Parameter | Description | Default |
+| --------- | ----------- | ------- |
+| `pdb.enabled` | Render the PodDisruptionBudget for multi-replica workloads | `true` |
+| `pdb.maxUnavailable` | Maximum pods that can be unavailable during a voluntary disruption | `1` |
+| `pdb.minAvailable` | Minimum pods that must stay available; overrides `maxUnavailable` when set | `null` |
+
+Example (`mdcore-pdb-values.yml`):
+
+```console
+helm install mdcore ./mdcore -f mdcore-pdb-values.yml --set mdcore_license_key=<SET_LICENSE_KEY>
+kubectl get pdb md-core-pdb
+```
+
+Keep `maxUnavailable` lower than the replica count (and `minAvailable` lower than it, too), otherwise a drain can never complete. Every replica consumes one license activation.
 
 ## KEDA Autoscaling
 
@@ -386,7 +714,9 @@ The following table lists the configurable parameters of the Metadefender core c
 | `exposure.gateway.className` | GatewayClass name for dedicated mode | `"eg"` |
 | `exposure.gateway.gatewayName` | Existing Gateway name for shared mode | `""` |
 | `exposure.defaults.hostnames` | Hostnames for `gateway` mode (`<APP_NAMESPACE>` substituted) | see `values.yaml` |
-| `exposure.defaults.tls.mode` | `None` \| `Terminate` \| `Passthrough` \| `providerManaged` | `"None"` |
+| `exposure.defaults.tls.mode` | `None` \| `Terminate` \| `providerManaged` (`Passthrough` is rejected) | `"None"` |
+| `exposure.defaults.tls.secret` | TLS Secret for `tls.mode: Terminate` | `"mdcore-tls"` |
+| `exposure.defaults.tls.options` | Listener `tls.options` map; **required** for `tls.mode: providerManaged` | `{}` |
 | `exposure.extraPolicies` | Raw YAML docs for implementation-specific policies (`gateway` mode); defaults to the Envoy ClientTrafficPolicy | see `values.yaml` |
 | `statefulset.enabled` | Run md-core as a StatefulSet instead of a Deployment | `false` |
 | `statefulset.volumeClaimTemplate.enabled` | Give each md-core replica its own PVC for `persistentDir` | `false` |

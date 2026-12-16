@@ -1,0 +1,56 @@
+## Example: MD Core behind Istio (shared Gateway, Gateway API).
+## Prerequisites: Gateway API CRDs + Istio installed with its Gateway API support; an existing
+## Gateway named below. The GatewayClass is `istio`. See the "Istio" part of the Gateway API
+## section in mdcore-README.md for the copy-pasteable install and the verification steps.
+##
+## Minimum changes: set mdcore_license_key below (or pass --set mdcore_license_key=<KEY>) and
+## exposure.gateway.gatewayName to your existing Gateway. The hostname defaults to
+## <APP_NAMESPACE>-mdcore.k8s; change exposure.defaults.hostnames to your real hostname.
+##
+## helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-gateway-istio-values.yml \
+##   --set mdcore_license_key=<KEY>
+
+mdcore_license_key: <SET_LICENSE_KEY_HERE>   # A valid license key, **this value is mandatory**
+
+exposure:
+  mode: gateway
+  gateway:
+    mode: shared
+    gatewayName: istio-gateway          # existing Gateway managed by Istio
+    # gatewayNamespace: ""
+    # sectionName: http
+  defaults:
+    hostnames:
+      - <APP_NAMESPACE>-mdcore.k8s
+    service: md-core
+    port: 8008
+    tls:
+      mode: None                      # HTTP-only: fine for API clients, but MD Core issues its
+                                      # session cookie with `Secure`, which browsers refuse to
+                                      # store over http://. Use tls.mode: Terminate (and an HTTPS
+                                      # listener on the Gateway) if the web UI must be usable.
+  ## The chart's default extraPolicies is an Envoy Gateway ClientTrafficPolicy. Istio does not
+  ## serve gateway.envoyproxy.io, so leaving it set makes `helm install` fail with
+  ## "no matches for kind ClientTrafficPolicy". Clear it.
+  ##
+  ## Underscore headers need no policy here. Istio's gateway is Envoy, but Istio leaves
+  ## headers_with_underscores_action at Envoy's ALLOW default instead of overriding it to
+  ## RejectRequest the way Envoy Gateway does, so MD Core's `need_session_cookie` login header
+  ## reaches the backend unchanged. This is the one implementation of the three that needs no
+  ## underscore workaround.
+  extraPolicies: []
+    ## Session persistence (optional). Istio does not implement the Gateway API session
+    ## persistence fields; use a DestinationRule against the backing Service, e.g.:
+    # - apiVersion: networking.istio.io/v1
+    #   kind: DestinationRule
+    #   metadata:
+    #     name: mdcore-session-affinity
+    #   spec:
+    #     host: md-core
+    #     trafficPolicy:
+    #       loadBalancer:
+    #         consistentHash:
+    #           useSourceIp: true
+
+core_ingress:
+  enabled: false

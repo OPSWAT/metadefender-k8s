@@ -1,0 +1,11 @@
+# Example: highly available MD Core with a PodDisruptionBudget.
+# Each replica consumes one MD Core license activation.
+# Usage: helm install mdcore ./mdcore -f mdcore-pdb-values.yml --set mdcore_license_key=<LICENSE_KEY>
+core_components:
+  md-core:
+    replicas: 3
+
+pdb:
+  enabled: true        # default; set to false to render no PodDisruptionBudget
+  maxUnavailable: 1    # at most one md-core pod evicted at a time (integer or "33%")
+  # minAvailable: 2    # alternative; when set it replaces maxUnavailable

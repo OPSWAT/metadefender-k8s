@@ -1,156 +1,37 @@
-# Example of loading a custom certificate from a secret named "my-custom-cert" that has the certificate data in the "cert-data" field.
+# Example of trusting a custom CA certificate, kept in a secret named "my-custom-cert" with the certificate in the "cert-data" field:
+#   kubectl -n <namespace> create secret generic my-custom-cert --from-file=cert-data=<path to the CA certificate>
+#
+# With UPDATE_CA_CERTS_ENABLED set to "true", every MetaDefender Storage Security image adds the certificates in
+# /usr/local/share/ca-certificates to its trust store when it starts. That needs root: for containers that run as another
+# user (mdss-noroot-rofs.yml, OpenShift's restricted SCC), see "Trusting a private CA" in mdss-openshift-README.md.
+
+mdss-common-environment:
+  UPDATE_CA_CERTS_ENABLED: "true"
 
 mdss_components:
-  mongomigrations:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
+  pgmigrations: &custom-ca
+    extraVolumeMounts:
       - name: my-cert
+        mountPath: /usr/local/share/ca-certificates/my-custom-cert.crt
+        subPath: cert-data
+        readOnly: true
+    extraVolumes:
+      my-cert:
+        name: my-cert
         secret:
           secretName: my-custom-cert
-
-  licensingservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  smbservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  discoveryservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  scanningservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  notificationservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  jobdispatcher:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  postactionsservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  apigateway:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  webclient:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  systemchecks:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  securitychecklistservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-              
-  loadbalancerservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
-
-  loggingservice:
-    update_ca: true
-    customMounts:
-      - mountPath: "/usr/local/share/ca-certificates/my-custom-cert.crt"
-        name: my-cert
-        subPath: cert-data
-    customVolumes:
-      - name: my-cert
-        secret:
-          secretName: my-custom-cert
+  licensingservice: *custom-ca
+  identityservice: *custom-ca
+  configurationservice: *custom-ca
+  jobdispatcher: *custom-ca
+  loggingservice: *custom-ca
+  notificationservice: *custom-ca
+  scanningservice: *custom-ca
+  discoveryservice: *custom-ca
+  remediationsservice: *custom-ca
+  storagesservice: *custom-ca
+  workflowmanagerservice: *custom-ca
+  apigateway: *custom-ca
+  webclient: *custom-ca
+  smbservice: *custom-ca
+  nfsservice: *custom-ca

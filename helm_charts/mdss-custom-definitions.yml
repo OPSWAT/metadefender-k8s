@@ -1,7 +1,7 @@
 
 # Example of custom pod definitions that can be used to set node selectors, tolerations etc.
 mdss_components:
-  mongodb:
+  postgres-mdss:
     customPodDefinitions:
       nodeSelector:
         labelName: labelValue         # For example we can fix the DB pod to run on a single node

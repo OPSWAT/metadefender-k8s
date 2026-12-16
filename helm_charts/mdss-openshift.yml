@@ -1,66 +1,79 @@
-# Run these commands in the namespace you deploy into, before installing the chart:
-# oc create sa mdss -n <namespace>
-# oc adm policy add-scc-to-user privileged -z mdss -n <namespace>
-#
-# Components without an explicit securityContext below run under the default restricted SCC,
-# i.e. as an arbitrary non-root UID that belongs to the root group. The images support this
-# once the two root-only startup steps are switched off (see mdss-common-environment).
-# The components that still need root are pinned to UID 0 and use the mdss service account.
-# The SMB service (deployed when "smb" is in ENABLED_MODULES) is the one that needs the
-# privileged SCC: it mounts shares with the kernel's CIFS client (see smbservice below).
+# Red Hat OpenShift / OKD. See mdss-openshift-README.md.
+# Before installing, in the project you deploy into (the SCC grant needs a cluster admin):
+#   oc create sa mdss -n <project>
+#   oc adm policy add-scc-to-user privileged -z mdss -n <project>
 
 persistance_enabled: false
 
 mdss-common-environment:
-  # expose-localhost.sh rewrites /etc/hosts, which needs root; it is a docker-compose
-  # leftover that is not needed in a cluster
-  EXPOSE_LOCALHOST_ENABLED: "false"
-  # Log to stdout only instead of piping through rotatelogs into /var/log/mdss, which is not
-  # writable by an arbitrary UID (OpenShift collects container stdout)
-  ROTATELOGS_ENABLED: "false"
+  EXPOSE_LOCALHOST_ENABLED: "false"      # rewrites /etc/hosts, which needs root
+  ROTATELOGS_ENABLED: "false"            # process output to stdout instead of /var/log/mdss
 
-# OpenShift names its cluster DNS Service dns-default in the openshift-dns namespace
 webclient_nginx:
   resolver: dns-default.openshift-dns.svc.cluster.local
 
+# Every container: non-root, no privilege escalation, no capabilities, read-only root filesystem.
+# No runAsUser: the restricted-v2 SCC assigns a UID from the project's range and rejects any other.
+# With a read-only root filesystem the chart mounts emptyDir volumes at /tmp, /var/tmp and /app/logs.
+securityContext:
+  runAsNonRoot: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+  seccompProfile:
+    type: RuntimeDefault
+  readOnlyRootFilesystem: true
+
+# A component's securityContext replaces the one above. Only postgres-mdss and smbservice use the mdss service account.
 mdss_components:
-  # initdb must own its data directory, which the upstream image creates for the postgres
-  # user (UID 999); an arbitrary UID cannot chmod it. For production use an external database
-  # (deploy_with_mdss_db: false) or an OpenShift-ready image such as bitnami/postgresql.
+  # initdb must own its data directory, which the image creates for UID 999.
+  # For a hardened database, use an external PostgreSQL (deploy_with_mdss_db: false).
   postgres-mdss:
     securityContext:
       runAsUser: 999
     customPodDefinitions:
       serviceAccountName: mdss
-  redis:
+  # writes its data directory under /var/lib/rabbitmq, so no read-only root filesystem
+  rabbitmq:
     securityContext:
-      runAsUser: 0
-    customPodDefinitions:
-      serviceAccountName: mdss
+      runAsNonRoot: true
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop: [ALL]
+      seccompProfile:
+        type: RuntimeDefault
+  # webclient and apigateway listen on port 80: the sysctl lets non-root processes in the pod bind it
   webclient:
-    securityContext:
-      runAsUser: 0
     customPodDefinitions:
-      serviceAccountName: mdss
+      securityContext:
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
+    extraVolumes:
+      nginx-cache:
+        name: nginx-cache
+        emptyDir: {}
+      nginx-run:
+        name: nginx-run
+        emptyDir: {}
+      webclient-html:
+        name: webclient-html
+        emptyDir: {}
+    extraVolumeMounts:
+      - name: nginx-cache
+        mountPath: /var/cache/nginx
+      - name: nginx-run
+        mountPath: /var/run
+      - name: webclient-html
+        mountPath: /usr/share/nginx/html
   apigateway:
-    securityContext:
-      runAsUser: 0
     customPodDefinitions:
-      serviceAccountName: mdss
-  # The licensing image always pipes its output through rotatelogs into /var/log/mdss
-  # (it does not honour ROTATELOGS_ENABLED), so it keeps running as root
-  licensingservice:
-    securityContext:
-      runAsUser: 0
-    customPodDefinitions:
-      serviceAccountName: mdss
-  # The .NET SMB service (the chart's default image) mounts each share with the kernel's CIFS
-  # client. On OpenShift that needs root, CAP_SYS_ADMIN and the SELinux type spc_t: SELinux
-  # denies a normal container (container_t) a CIFS mount even as root with CAP_SYS_ADMIN.
-  # The privileged SCC on the mdss service account allows all three.
-  # It also needs the cifs kernel module on the nodes, a share account allowed to sign in with
-  # NTLMv2, and, for NetApp, the address MDSS connects from (each worker's IP, or an EgressIP
-  # for the namespace) in the SVM's Vscan scanner pool, for access to the ONTAP_ADMIN$ share.
+      securityContext:
+        sysctls:
+          - name: net.ipv4.ip_unprivileged_port_start
+            value: "0"
+  # The .NET SMB service ("smb" module) mounts shares with the kernel's CIFS client: root,
+  # CAP_SYS_ADMIN and SELinux type spc_t, which the privileged SCC allows
   smbservice:
     securityContext:
       runAsUser: 0
@@ -71,19 +84,12 @@ mdss_components:
       appArmorProfile: null            # the chart default's AppArmor setting; OpenShift nodes use SELinux
     customPodDefinitions:
       serviceAccountName: mdss
-  # On FIPS-enabled clusters the kernel cannot use NTLM, so the .NET SMB service cannot sign in.
-  # There, or where the privileged SCC is not allowed, replace the block above with the
-  # unprivileged SMB service, which runs under the restricted SCC:
+  # On FIPS-enabled clusters, or without the privileged SCC, use the unprivileged SMB service
+  # instead; null removes the settings above, so it gets the general securityContext:
   # smbservice:
   #   image: mdintegrations_smbservice
   #   securityContext: null
-  #   extraVolumes:
-  #     smb-logs:
-  #       name: smb-logs
-  #       emptyDir: {}
-  #   extraVolumeMounts:
-  #     - name: smb-logs
-  #       mountPath: /app/logs
+  #   customPodDefinitions: null
 
 # On OpenShift a Route is the native way to expose a Service outside the cluster, so this
 # example uses one instead of an Ingress. The chart renders it from
@@ -99,8 +105,9 @@ mdss_components:
 # HTTPS. The router's default certificate is used; to serve your own, add `certificate`
 # and `key` under `tls`.
 #
-# The router closes requests after 30 s by default; webclient's nginx allows 60 s (its
-# default proxy_read_timeout), so the Route matches that.
+# The router closes requests after 30 s by default. webclient's nginx allows 60 s (its
+# default proxy_read_timeout), and 1800 s for PDF report downloads, so the Route allows
+# the longest of them; nginx still ends every other request after 60 s.
 #
 # The ONTAP Connector cannot use this Route: its config.ini takes an IPv4 address only,
 # and the router picks the backend by hostname. Give it a LoadBalancer or NodePort
@@ -112,7 +119,7 @@ mdss_route:
   port: 80
   host: ""                             # empty -> OpenShift generates the hostname
   annotations:
-    haproxy.router.openshift.io/timeout: 60s
+    haproxy.router.openshift.io/timeout: 1800s
   tls:
     termination: edge
     insecureEdgeTerminationPolicy: Redirect

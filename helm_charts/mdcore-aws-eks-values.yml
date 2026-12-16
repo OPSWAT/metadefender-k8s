@@ -71,18 +71,45 @@ core_ingress:
     alb.ingress.kubernetes.io/scheme: internet-facing
     alb.ingress.kubernetes.io/target-type: ip
 
-## Optional Gateway API example (opt-in; requires Gateway API CRDs + a GatewayClass impl).
-## Cloud-specific ALB annotation parity is not covered yet — do not expect 1:1 Ingress annotation mapping.
+## Optional Gateway API example (opt-in). Requires the upstream Gateway API CRDs, the
+## gateway.k8s.aws CRDs (the ALBC Helm chart ships NONE), and AWS Load Balancer Controller v3 with
+## the ALBGatewayAPI feature gate on. Validated on EKS 1.37 with ALBC v3.6.3 and MD Core 5.24.0.
+## Full recipe and prerequisites: helm_charts/mdcore-gateway-aws-values.yml
+## Failure modes: the "AWS (ALB / AWS Load Balancer Controller)" part of the Gateway API section in
+## mdcore-README.md - several of them fail silently.
+##
+## The two ALB Ingress annotations above have NO portable Gateway API field. On ALBC they are typed
+## CRDs, reached through Gateway.spec.infrastructure.parametersRef, which the chart renders only on
+## a Gateway it owns (gateway.mode: dedicated):
+##   alb.ingress.kubernetes.io/scheme      -> LoadBalancerConfiguration.spec.scheme
+##   alb.ingress.kubernetes.io/target-type -> TargetGroupConfiguration.spec.defaultConfiguration.targetType
+#
 # exposure:
 #   mode: gateway
 #   gateway:
-#     mode: shared                    # or dedicated + className (e.g. alb)
-#     gatewayName: shared-gateway
+#     mode: dedicated
+#     className: alb
+#     name: core-gateway
+#     infrastructure:
+#       parametersRef:
+#         group: gateway.k8s.aws
+#         kind: LoadBalancerConfiguration
+#         name: mdcore-alb-config       # must be in the Gateway's namespace, or it is ignored
 #   defaults:
 #     hostnames:
-#       - <APP_NAMESPACE>-mdcore.k8s
+#       - <APP_NAMESPACE>-mdcore.k8s    # also what ALBC matches an ACM certificate against
+#     service: md-core
+#     port: 8008
 #     tls:
-#       mode: None                    # or providerManaged for ACM ARN listeners
+#       mode: None                      # Terminate works, but ONLY with an ACM certificate whose
+#                                       # domain matches the hostname above: ALBC ignores
+#                                       # tls.secret / certificateRefs entirely.
+#                                       # providerManaged renders correctly from 5.24.2 (needs
+#                                       # tls.options) but is not the ALBC path: ALBC matches ACM
+#                                       # against the hostname, not listener options. Untested here.
+#   extraPolicies: []                   # REQUIRED: the chart's default is an Envoy
+#                                       # ClientTrafficPolicy, and gateway.envoyproxy.io does not
+#                                       # exist on an ALBC cluster, so the render fails outright.
 
 
 # enable TLS

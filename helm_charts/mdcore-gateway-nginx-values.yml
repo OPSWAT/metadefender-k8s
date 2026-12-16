@@ -1,0 +1,60 @@
+## Example: MD Core behind NGINX Gateway Fabric (shared Gateway).
+## Prerequisites: Gateway API CRDs + NGF installed (with nginxGateway.snippets.enable=true,
+## see extraPolicies below); an existing Gateway named below.
+##
+## helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-gateway-nginx-values.yml \
+##   --set mdcore_license_key=<KEY>
+
+exposure:
+  mode: gateway
+  gateway:
+    mode: shared
+    gatewayName: nginx-gateway          # existing Gateway in this (or gatewayNamespace)
+    # gatewayNamespace: ""
+    # sectionName: http
+  defaults:
+    hostnames:
+      - <APP_NAMESPACE>-mdcore.k8s
+    service: md-core
+    port: 8008
+    tls:
+      mode: None
+  # The chart's default extraPolicies is an Envoy Gateway ClientTrafficPolicy. NGF does not
+  # serve gateway.envoyproxy.io, so leaving it set makes `helm install` fail with
+  # "no matches for kind ClientTrafficPolicy". Replace it with the NGF equivalent.
+  extraPolicies:
+    ## REQUIRED for the MD Core web UI behind NGF - not an optional example.
+    ## NGINX silently drops request headers whose names contain underscores
+    ## (underscores_in_headers defaults to off), and MD Core's login API takes the
+    ## `need_session_cookie` header: POST /login never sees it and the UI cannot log in.
+    ## The dashed spelling passes NGINX but is ignored by MD Core, so renaming is not a
+    ## workaround. Equivalent to the ClientTrafficPolicy in mdcore-gateway-envoy-values.yml.
+    ##
+    ## PREREQUISITE: snippets are OFF by default in NGF. Install NGF with
+    ##   --set nginxGateway.snippets.enable=true
+    ## (or add --snippets to the nginx-gateway container args plus the snippets RBAC rules).
+    ## Without it the CRD is absent and `helm install` fails with
+    ## "no matches for kind SnippetsPolicy".
+    ##
+    ## `targetRefs[].name` must match exposure.gateway.gatewayName above. SnippetsPolicy only
+    ## attaches to Gateways in its own namespace, and the chart renders this into the release
+    ## namespace - if the Gateway lives elsewhere (gatewayNamespace), apply the policy there
+    ## by hand instead of through extraPolicies.
+    ##
+    ## NGF does not validate snippet contents: a bad directive makes it roll back to the last
+    ## valid config, so check `kubectl logs` on the nginx-gateway pod after applying.
+    - apiVersion: gateway.nginx.org/v1alpha1
+      kind: SnippetsPolicy
+      metadata:
+        name: mdcore-allow-underscore-headers
+      spec:
+        targetRefs:
+          - group: gateway.networking.k8s.io
+            kind: Gateway
+            name: nginx-gateway
+        snippets:
+          - context: http.server
+            value: "underscores_in_headers on;"
+
+core_ingress:
+  enabled: false

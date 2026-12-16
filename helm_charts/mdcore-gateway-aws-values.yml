@@ -1,0 +1,177 @@
+## Example: MD Core behind an AWS Application Load Balancer, provisioned through the Gateway API
+## by the AWS Load Balancer Controller (ALBC) v3 - dedicated Gateway.
+##
+## Validated on EKS 1.37 (us-east-1) with ALBC v3.6.3, Gateway API CRDs v1.6.3 and MD Core 5.24.0:
+## MD Core served through an ALB with no Ingress object present, re-verified end to end after an
+## in-place control-plane upgrade 1.34 -> 1.37. See the "AWS (ALB / AWS Load
+## Balancer Controller)" part of the Gateway API section in mdcore-README.md for the full
+## prerequisite list - several of the steps below fail *silently* if skipped.
+##
+## Prerequisites (all of them; the chart installs none of them):
+##
+##   # 1. Upstream Gateway API CRDs (standard channel)
+##   kubectl apply --server-side -f \
+##     "https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/standard-install.yaml"
+##
+##   # 2. The gateway.k8s.aws CRDs. The ALBC Helm chart ships ZERO CRDs - these are a separate apply.
+##   kubectl apply -f \
+##     "https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/refs/heads/main/config/crd/gateway/gateway-crds.yaml"
+##
+##   # Before 3: the controller's ServiceAccount and AWS permissions. The install below uses
+##   #     serviceAccount.create=false, so kube-system/aws-load-balancer-controller must already
+##   #     exist with the controller's IAM policy attached through IRSA or EKS Pod Identity -
+##   #     without it the Deployment cannot create Pods. Follow the controller's install guide:
+##   #     https://kubernetes-sigs.github.io/aws-load-balancer-controller/latest/deployment/installation/
+##   #     (or drop serviceAccount.create=false and annotate the chart-created account for IRSA).
+##
+##   # 3. The controller, with the ALB Gateway API controller switched on explicitly.
+##   #    ALBC decides at startup whether to run the Gateway controllers; installed before the CRDs
+##   #    above exist, it comes up healthy and ignores every Gateway and HTTPRoute.
+##   helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+##     --version 3.6.3 -n kube-system \
+##     --set clusterName=<CLUSTER> \
+##     --set serviceAccount.create=false --set serviceAccount.name=aws-load-balancer-controller \
+##     --set controllerConfig.featureGates.ALBGatewayAPI=true
+##
+##   # 4. A GatewayClass. The controller does not create one.
+##   kubectl apply -f - <<EOF
+##   apiVersion: gateway.networking.k8s.io/v1
+##   kind: GatewayClass
+##   metadata:
+##     name: alb
+##   spec:
+##     controllerName: gateway.k8s.aws/alb
+##   EOF
+##
+##   # 5. The two ALB knobs, as typed CRs in the RELEASE namespace (see the block at the end of
+##   #    this file). They replace the alb.ingress.kubernetes.io/scheme and /target-type
+##   #    annotations used by mdcore-aws-eks-values.yml; there is no portable chart key for either.
+##
+## helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-gateway-aws-values.yml \
+##   --set mdcore_license_key=<KEY>
+
+mdcore_license_key: <SET_LICENSE_KEY_HERE>   # A valid license key, **this value is mandatory**
+
+exposure:
+  mode: gateway
+  gateway:
+    ## Dedicated, not shared: infrastructure.parametersRef is only rendered on a Gateway the chart
+    ## owns, and that reference is the only way to reach the ALB settings.
+    mode: dedicated
+    className: alb                    # GatewayClass bound to gateway.k8s.aws/alb
+    name: core-gateway
+    infrastructure:
+      parametersRef:
+        group: gateway.k8s.aws
+        kind: LoadBalancerConfiguration
+        name: mdcore-alb              # must be in the same namespace as the Gateway, or it is ignored
+  defaults:
+    hostnames:
+      ## Becomes a Host-header match in the ALB listener rule. Point a CNAME at the ALB's DNS name,
+      ## or requests must carry this Host header - hitting the ALB name directly returns 404.
+      - <APP_NAMESPACE>-mdcore.k8s
+    service: md-core
+    port: 8008
+    tls:
+      mode: None                      # HTTP only. See the TLS note below before changing this.
+
+  ## REQUIRED. The chart's default extraPolicies is an Envoy Gateway ClientTrafficPolicy, and
+  ## gateway.envoyproxy.io does not exist on an ALBC cluster, so leaving it set makes `helm install`
+  ## fail with "no matches for kind ClientTrafficPolicy".
+  ##
+  ## Nothing is needed in its place: unlike Envoy Gateway (400) and NGINX Gateway Fabric (header
+  ## silently dropped), the ALB forwards MD Core's `need_session_cookie` login header unchanged.
+  extraPolicies: []
+
+## TLS: `tls.mode: Terminate` DOES work on ALBC, with one hard constraint - the certificate must
+## already exist in ACM and match the route hostname. ALBC never reads `certificateRefs`, so the
+## `tls.secret` below is ignored: you cannot bring your own Kubernetes Secret through the chart.
+##
+## Verified end to end on the live cluster: with an ACM certificate matching the hostname, ALBC
+## created the HTTPS:443 listener and attached the discovered cert automatically, and MD Core
+## served /readyz, /stat/engines (18/18 active) and the web UI over HTTPS - with `POST /login`
+## returning its `Secure` session cookie, which is what makes the browser UI usable.
+##
+## To turn HTTPS on:
+##   1. Put a certificate in ACM whose domain matches the hostname you set below (import your own,
+##      or request one for a domain you control).
+##   2. Set exposure.defaults.hostnames to that exact hostname.
+##   3. Set exposure.defaults.tls.mode: Terminate. `tls.secret` is required by the Gateway API
+##      schema but has no effect on ALBC.
+##
+## With NO matching ACM certificate the Gateway is rejected, and the failure is easy to misread:
+##
+##   tls.mode: Terminate + hostnames: []        -> Gateway Accepted=False (Invalid)
+##     "No hostnames found for TLS cert discovery for listener ... with protocol:port HTTPS:443"
+##   tls.mode: Terminate + hostnames: [a.b.com] -> Gateway Accepted=False (Invalid)
+##     "no certificate found for host: a.b.com"
+##
+## Both messages appear ONLY in the Gateway's events (FailedBuildModel) and the controller log.
+## The Gateway condition itself says just "Check Gateway Events for more information", and the ALB
+## keeps serving the last good model - /readyz stayed 200 the whole time and no :443 listener was
+## ever created - so a rejected TLS change looks exactly like a working deployment.
+## Reverting to tls.mode: None restores Accepted=True with no manual cleanup.
+##
+## A certificate can also be named explicitly in
+## `LoadBalancerConfiguration.spec.listenerConfigurations[].defaultCertificate` instead of being
+## discovered by hostname. `tls.mode: providerManaged` rendered a Gateway the API server rejected
+## in chart 5.24.0; from 5.24.2 it renders correctly once tls.options is set. It is still not the
+## ALBC path - ALBC matches ACM certificates against the hostname, not against listener options -
+## and it was not validated here. Use Terminate with an ACM certificate.
+##
+## Consequence if you leave this at None: MD Core issues its session cookie with `Secure`, which
+## browsers refuse to store over plain http://, so an HTTP-only ALB serves the REST API fine but
+## cannot complete a browser login. Turn on TLS as above if the web UI must be usable.
+
+## ---------------------------------------------------------------------------------------------
+## The two ALB settings, as typed CRs. Apply in the release namespace BEFORE `helm install`.
+##
+## `targetType: ip` is required, not a preference: ALBC infers `instance`, which needs a NodePort
+## Service, but in gateway mode md-core stays ClusterIP - the ALB then provisions with no targets
+## and every request times out.
+##
+## A TargetGroupConfiguration either carries its own `spec.targetReference` (as here, pointing at
+## the md-core Service) or is referenced from the LoadBalancerConfiguration as a
+## `defaultTargetGroupConfiguration` - never both. Set both and the Gateway sits at
+## `Accepted=False (Invalid)`, visible only in `.status.conditions`: no pod error, no event, no
+## Helm failure. It looks exactly like an ALB that is slow to come up.
+##
+## These can also be moved into `exposure.extraPolicies` above so Helm manages them with the
+## release; they are shown as plain manifests here because that is how the setup was validated.
+## ---------------------------------------------------------------------------------------------
+#
+# ---
+# apiVersion: gateway.k8s.aws/v1
+# kind: LoadBalancerConfiguration
+# metadata:
+#   name: mdcore-alb                   # matches exposure.gateway.infrastructure.parametersRef.name
+#   namespace: <APP_NAMESPACE>
+# spec:
+#   scheme: internet-facing            # replaces alb.ingress.kubernetes.io/scheme; "internal" is the default
+#   manageBackendSecurityGroupRules: true
+#   ## Subnet discovery looks for subnets tagged kubernetes.io/role/elb. On an account where those
+#   ## tags are missing or shared, name the subnets instead of tagging them:
+#   # loadBalancerSubnets:
+#   #   - identifier: subnet-xxxxxxxx
+#   #   - identifier: subnet-yyyyyyyy
+# ---
+# apiVersion: gateway.k8s.aws/v1
+# kind: TargetGroupConfiguration
+# metadata:
+#   name: mdcore-tgc
+#   namespace: <APP_NAMESPACE>
+# spec:
+#   targetReference:
+#     group: ""
+#     kind: Service
+#     name: md-core
+#   defaultConfiguration:
+#     targetType: ip                   # replaces alb.ingress.kubernetes.io/target-type
+#     protocol: HTTP
+#     healthCheckConfig:
+#       healthCheckPath: /readyz
+#       healthCheckProtocol: HTTP
+#     ## Session affinity is not a Gateway API field on ALBC either; it is a target-group attribute:
+#     # targetGroupAttributes:
+#     #   - key: stickiness.enabled
+#     #     value: "true"
