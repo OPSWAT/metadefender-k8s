@@ -76,3 +76,33 @@ keda
 hpa
 {{- end -}}
 {{- end }}
+
+{{/*
+Non-empty when the component already mounts a volume at /app/logs (call with the component).
+*/}}
+{{- define "mdss.mountsAppLogs" -}}
+{{- range .extraVolumeMounts }}{{ if eq .mountPath "/app/logs" }}true{{ end }}{{ end -}}
+{{- end }}
+
+{{/*
+Size of the memory-backed /dev/shm to mount, empty when shm_size is unset or extraVolumeMounts already mounts /dev/shm (call with the component).
+*/}}
+{{- define "mdss.shmSize" -}}
+{{- $own := false -}}
+{{- range .extraVolumeMounts }}{{ if eq .mountPath "/dev/shm" }}{{ $own = true }}{{ end }}{{ end -}}
+{{- if not $own }}{{ .shm_size | default "" }}{{ end -}}
+{{- end }}
+
+{{/*
+Name of the PVC the bundled PostgreSQL mounts, empty when it uses hostPath (call with the root context).
+The PVC and the Deployment both take the name from here, so the two cannot differ.
+*/}}
+{{- define "mdss.pgClaimName" -}}
+{{- /* pvc is missing on a helm upgrade --reuse-values from a chart that did not have it */ -}}
+{{- $pvc := .Values.pvc | default dict -}}
+{{- if $pvc.existingClaim -}}
+{{- $pvc.existingClaim -}}
+{{- else if $pvc.enabled -}}
+{{- $pvc.name | default "postgres-mdss-data" -}}
+{{- end -}}
+{{- end }}

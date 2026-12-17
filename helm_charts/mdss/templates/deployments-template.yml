@@ -14,6 +14,14 @@
 {{- end -}}
 
 {{ if and (not (eq $component.enabled false)) (or $.Values.deploy_with_mdss_db (not $component.is_db)) ( or (not $component.module_name) (contains (print $component.module_name) (index $.Values "mdss-common-environment").ENABLED_MODULES))  }}
+{{- if not $component.name }}
+{{- fail (printf "mdss_components.%s is not a component of this chart (mongodb and mongomigrations were removed in 4.7.0): remove it from your values" $component_name) }}
+{{- end }}
+{{- /* The PVC holds PostgreSQL only; any other persistentDir is a folder under hostPathPrefix */}}
+{{- $claimName := "" }}
+{{- if $component.is_db }}
+{{- $claimName = include "mdss.pgClaimName" $ }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -109,6 +117,22 @@ spec:
           readinessProbe:
             {{- toYaml $component.readinessProbe | nindent 12 }}
           {{- end }}
+          {{- /* update_ca owns postStart; the component's lifecycle adds the rest (the webclient's preStop) */}}
+          {{- $lifecycle := $component.lifecycle | default dict }}
+          {{- if $component.update_ca }}
+            {{- $lifecycle = omit $lifecycle "postStart" }}
+          {{- end }}
+          {{- if or $component.update_ca $lifecycle }}
+          lifecycle:
+            {{- if $component.update_ca }}
+            postStart:
+              exec:
+                command: ["/bin/sh", "-c", "update-ca-certificates"]
+            {{- end }}
+            {{- with $lifecycle }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
           {{- if $component.command }}
           command: 
             {{- toYaml $component.command | nindent 12 }}
@@ -137,12 +161,16 @@ spec:
             {{- if (and $component.persistentDir $.Values.persistance_enabled) }}
             - name: {{ $component.name }}
               mountPath: {{ $component.persistentDir }}
-              {{- if not (eq $.Values.storage_provisioner "hostPath") }}
+              {{- if $claimName }}
               subPath: {{ $component.name }}
               {{- end }}
             {{ end }}
             {{- if $component.extraVolumeMounts }}
               {{- toYaml $component.extraVolumeMounts | nindent 12 }}
+            {{- end }}
+            {{- if include "mdss.shmSize" $component }}
+            - name: dshm
+              mountPath: /dev/shm
             {{- end }}
             {{- $rofs := false }}
             {{- if hasKey $component "securityContext" }}
@@ -157,6 +185,10 @@ spec:
               mountPath: /tmp
             - name: vartmp
               mountPath: /var/tmp
+            {{- if not (include "mdss.mountsAppLogs" $component) }}
+            - name: app-logs
+              mountPath: /app/logs
+            {{- end }}
             {{- end }}
           {{- if $component.resources }}
           resources:
@@ -169,12 +201,6 @@ spec:
       initContainers:
         {{- toYaml $component.initContainers | nindent 8 }}
       {{- end }}
-          {{- if $component.update_ca }}
-          lifecycle:
-            postStart:
-              exec:
-                command: ["/bin/sh", "-c", "update-ca-certificates"]
-          {{- end}}
       restartPolicy: Always
       {{- if $.Values.imagePullSecrets }}
       imagePullSecrets:
@@ -193,7 +219,7 @@ spec:
             name: {{ $component.mountConfig.configName }}
         {{ end }}
         {{- if (and $component.persistentDir $.Values.persistance_enabled) }}
-        {{- if eq $.Values.storage_provisioner "hostPath" }}
+        {{- if not $claimName }}
         - name: {{ $component.name }}
           hostPath:
             path: {{ printf "/%s/%s" ( $.Values.hostPathPrefix | replace "<APP_NAMESPACE>" $.Release.Namespace) $component.name }}
@@ -201,7 +227,7 @@ spec:
         {{ else }}
         - name: {{ $component.name }}
           persistentVolumeClaim:
-            claimName: {{ printf "%s-pvc" $.Values.storage_name }}
+            claimName: {{ $claimName }}
             {{ end }}
         {{ end }}
         {{- if $component.extraVolumes -}}
@@ -209,6 +235,12 @@ spec:
         -
             {{- toYaml $volume | nindent 10 }}
         {{- end }}
+        {{- end }}
+        {{- with include "mdss.shmSize" $component }}
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ . }}
         {{- end }}
         {{- $rofs := false }}
         {{- if hasKey $component "securityContext" }}
@@ -223,6 +255,10 @@ spec:
           emptyDir: {}
         - name: vartmp
           emptyDir: {}
+        {{- if not (include "mdss.mountsAppLogs" $component) }}
+        - name: app-logs
+          emptyDir: {}
+        {{- end }}
         {{- end }}
       hostAliases:
         {{- toYaml $.Values.mdssHostAliases | nindent 8 }}

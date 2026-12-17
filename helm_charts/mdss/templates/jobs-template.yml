@@ -13,7 +13,7 @@ spec:
     spec:
       containers:
         - name: auto-onboarding
-          image: {{ printf "%s/mdcloudservices_auto-onboarding:%s" $.Values.mdss_docker_repo $.Values.mdss_version | quote }}
+          image: {{ printf "%s/mdss_auto-onboarding:%s" $.Values.mdss_docker_repo $.Values.mdss_version | quote }}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -63,37 +63,41 @@ spec:
               echo "Sleeping for $REQUEST_DELAY seconds after registration..."
               sleep $REQUEST_DELAY
 
-              # First authenticate and extract the token
-              RESPONSE=$(curl --location --request POST "${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/user/authenticate" \
+              # The API gateway returns the session in cookies only (never in the body), and accepts it only from the cookie
+              COOKIES=$(mktemp)
+              HTTP_CODE=$(curl --location --request POST "${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/user/authenticate" \
                 --header 'Content-Type: application/json' \
                 --data-raw "{\"userName\": \"${USER_NAME}\", \"password\": \"${USER_PASSWORD}\"}" \
-                -s -w "\n%{http_code}")
+                --cookie-jar "$COOKIES" -s -o /dev/null -w "%{http_code}")
+              if [[ "$HTTP_CODE" != "200" ]] || ! grep -q "accessToken" "$COOKIES"; then
+                echo "Authentication failed with HTTP code $HTTP_CODE"
+                exit 1
+              fi
 
-              HTTP_CODE=$(tail -n1 <<< "$RESPONSE")
-              BODY=$(sed '$ d' <<< "$RESPONSE")
-
-              # Extract access token
-              ACCESS_TOKEN=$(echo $BODY | jq -r '.accessToken')
-              
-              curl -v --request POST \
+              # No -v: it would print the session cookie to the log
+              curl --request POST \
               --url "http://${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/onboarding/eula" \
-              --header "Authorization: Bearer ${ACCESS_TOKEN}" \
-              --data '{}'
+              --cookie "$COOKIES" \
+              --data '{}' \
+              -s -w "\n%{http_code}\n"
               echo "Sleeping for $REQUEST_DELAY seconds after EULA acceptance..."
               sleep $REQUEST_DELAY
 
-              # Then use the token to import configuration
-              curl --location --request POST "${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/Configuration/import" \
-              --header "Authorization: Bearer ${ACCESS_TOKEN}" \
-              --form "ConfigurationFile=@/${ONBOARDING_CONFIG_FILE_NAME}" \
-              -s -w "\n%{http_code}"
-              echo "Sleeping for $REQUEST_DELAY seconds after configuration import..."
-              sleep $REQUEST_DELAY
+              # Import the configuration, when one is given (mdss_import_config)
+              if [ -s "/${ONBOARDING_CONFIG_FILE_NAME}" ]; then
+                curl --location --request POST "${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/Configuration/import" \
+                --cookie "$COOKIES" \
+                --form "ConfigurationFile=@/${ONBOARDING_CONFIG_FILE_NAME}" \
+                -s -w "\n%{http_code}\n"
+                echo "Sleeping for $REQUEST_DELAY seconds after configuration import..."
+                sleep $REQUEST_DELAY
+              fi
 
-              curl -v --request POST \
+              curl --request POST \
               --url "http://${WEBCLIENT_HOST}:${WEBCLIENT_SERVICE_PORT_80}/api/onboarding" \
-              --header "Authorization: Bearer ${ACCESS_TOKEN}" \
-              --data '{}'
+              --cookie "$COOKIES" \
+              --data '{}' \
+              -s -w "\n%{http_code}\n"
 
               echo "Auto onboarding completed"
           envFrom:

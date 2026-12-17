@@ -29,6 +29,14 @@ metadata:
 data:
   {{- toYaml (index .Values "mdss-common-environment") | nindent 2 }}
   APIGATEWAY_HOST: {{ $apigwHost | quote }}
+  {{- if not (hasKey (index .Values "mdss-common-environment") "MDSS_VERSION") }}
+  # the version the migrations record and the services wait for before they start
+  MDSS_VERSION: {{ .Values.mdss_version | quote }}
+  {{- end }}
+  {{- if not (hasKey (index .Values "mdss-common-environment") "PRODUCT_VERSION") }}
+  # the version md-platform services report in telemetry; the same as MDSS_VERSION
+  PRODUCT_VERSION: {{ .Values.mdss_version | quote }}
+  {{- end }}
 
 ---
 apiVersion: v1
@@ -103,6 +111,14 @@ data:
         root   /usr/share/nginx/html;
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
       }
+      # Deployment Status's files, read by the startup page: a missing one is a 404, never the console's index.html
+      location ^~ /deployment-status/ {
+          root   /usr/share/nginx/html;
+          try_files $uri =404;
+          expires -1;
+          limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
+      }
+
       location / {
         try_files $uri $uri/ /index.html;
         # Not content-hashed -- revalidate on every load (see "Caching" up top).
@@ -129,6 +145,34 @@ data:
         proxy_pass http://$mdss_apigw$request_uri;
         proxy_set_header Host $host;
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny all; }
+      }
+      # The gateway builds a PDF report in full before it sends the first byte,
+      # so nginx's 60-second default read timeout cut large reports off. Keep the
+      # other directives in step with "location /api".
+      location /api/report/download/ {
+        limit_req zone=api_limit burst=100 nodelay;
+        proxy_read_timeout 1800s;
+
+        # Set Content-Length to 0 if not provided (for POST with no body)
+        set $fixed_content_length $content_length;
+        if ($fixed_content_length = "") {
+          set $fixed_content_length "0";
+        }
+
+        proxy_pass http://$mdss_apigw$request_uri;
+
+        proxy_set_header Host            $host;
+        proxy_set_header Content-Length  $fixed_content_length;
+
+        limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+        # Ensure backend error responses pass through to client
+        proxy_intercept_errors off;
       }
       location /api {
         limit_req zone=api_limit burst=100 nodelay;
@@ -202,6 +246,14 @@ data:
         root   /usr/share/nginx/html;
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
       }
+      # Deployment Status's files, read by the startup page: a missing one is a 404, never the console's index.html
+      location ^~ /deployment-status/ {
+          root   /usr/share/nginx/html;
+          try_files $uri =404;
+          expires -1;
+          limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
+      }
+
       location / {
         try_files $uri $uri/ /index.html;
         # Not content-hashed -- revalidate on every load (see "Caching" up top).
@@ -223,6 +275,34 @@ data:
         proxy_pass http://$mdss_apigw$request_uri;
         proxy_set_header Host $host;
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny all; }
+      }
+      # The gateway builds a PDF report in full before it sends the first byte,
+      # so nginx's 60-second default read timeout cut large reports off. Keep the
+      # other directives in step with "location /api".
+      location /api/report/download/ {
+        limit_req zone=api_limit burst=100 nodelay;
+        proxy_read_timeout 1800s;
+
+        # Set Content-Length to 0 if not provided (for POST with no body)
+        set $fixed_content_length $content_length;
+        if ($fixed_content_length = "") {
+          set $fixed_content_length "0";
+        }
+
+        proxy_pass http://$mdss_apigw$request_uri;
+
+        proxy_set_header Host            $host;
+        proxy_set_header Content-Length  $fixed_content_length;
+
+        limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
+        add_header Referrer-Policy "no-referrer" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
+
+        # Ensure backend error responses pass through to client
+        proxy_intercept_errors off;
       }
       location /api {
         limit_req zone=api_limit burst=100 nodelay;
@@ -278,7 +358,7 @@ data:
   enabled_plugins: |
     [rabbitmq_prometheus,rabbitmq_management].
   rabbitmq.conf: |
-    deprecated_features.permit.transient_nonexcl_queues = true
+    # Every queue the services declare is durable or exclusive, so the broker needs no deprecated-feature permit
 
 ---
 apiVersion: v1

@@ -1,0 +1,116 @@
+{{/*
+Optional Gateway API resources for MDSS.
+
+This is the Gateway API counterpart to mdss_ingress. It is additive: the Ingress
+template is untouched, and everything here is rendered only when mdss_gateway.enabled
+is true. `mdss_gateway` is not part of the chart's default values, so this template is
+inert on clusters without the Gateway API CRDs. See helm_charts/mdss-gateway-example.yml.
+
+Two models are supported:
+  - Shared Gateway: the platform team owns the Gateway. Set mdss_gateway.parentRefs and
+    the chart renders only the HTTPRoute (plus an optional ReferenceGrant).
+  - Self-contained Gateway: set mdss_gateway.gateway.create to true and the chart also
+    renders a Gateway with one listener for the MDSS host, and attaches the HTTPRoute to it.
+
+Mapping from mdss_ingress: host -> hostnames, service/port -> backendRefs, a "/" Prefix
+rule -> a "/" PathPrefix match, tls/secret -> Gateway listener certificateRefs. The
+`ingress.kubernetes.io/rewrite-target: /` annotation has no equivalent and is not needed:
+the route forwards "/" to "/" unchanged.
+*/}}
+{{- if and .Values.mdss_gateway .Values.mdss_gateway.enabled }}
+{{- $gw := .Values.mdss_gateway }}
+{{- $host := default "<APP_NAMESPACE>-mdss.k8s" $gw.host | replace "<APP_NAMESPACE>" .Release.Namespace }}
+{{- $own := default dict $gw.gateway }}
+{{- $gwName := default "mdss-gateway" $own.name }}
+{{- $tls := or $own.tls false }}
+{{- if $own.create }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gwName | quote }}
+  labels:
+    product: mdss
+  {{- if $own.annotations }}
+  annotations:
+    {{- toYaml $own.annotations | nindent 4 }}
+  {{- end }}
+spec:
+  gatewayClassName: {{ required "mdss_gateway.gateway.className is required when mdss_gateway.gateway.create is true" $own.className | quote }}
+  {{- if $own.addresses }}
+  addresses:
+    {{- toYaml $own.addresses | nindent 4 }}
+  {{- end }}
+  listeners:
+    - name: {{ ternary "https" "http" $tls }}
+      hostname: {{ $host | quote }}
+      port: {{ default (ternary 443 80 $tls) $own.port }}
+      protocol: {{ ternary "HTTPS" "HTTP" $tls }}
+      {{- if $tls }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: {{ default "mdss-tls" $own.secret | quote }}
+            {{- if $own.secretNamespace }}
+            namespace: {{ $own.secretNamespace | quote }}
+            {{- end }}
+      {{- end }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ default "mdss-httproute" $gw.name | quote }}
+  labels:
+    product: mdss
+  {{- if $gw.annotations }}
+  annotations:
+    {{- toYaml $gw.annotations | nindent 4 }}
+  {{- end }}
+spec:
+  parentRefs:
+    {{- if $gw.parentRefs }}
+    {{- toYaml $gw.parentRefs | nindent 4 }}
+    {{- else if $own.create }}
+    - name: {{ $gwName | quote }}
+    {{- else }}
+    {{- fail "mdss_gateway needs either parentRefs (shared Gateway) or gateway.create: true (self-contained Gateway)" }}
+    {{- end }}
+  hostnames:
+    - {{ $host | quote }}
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ default "/" $gw.path | quote }}
+      {{- if $gw.filters }}
+      filters:
+        {{- toYaml $gw.filters | nindent 8 }}
+      {{- end }}
+      backendRefs:
+        - name: {{ default "webclient" $gw.service | quote }}
+          port: {{ default 80 $gw.port }}
+{{- if and $gw.referenceGrant $gw.referenceGrant.enabled }}
+---
+# Lets a Gateway in another namespace reference the TLS Secret in this namespace.
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: {{ default "mdss-gateway-tls" $gw.referenceGrant.name | quote }}
+  labels:
+    product: mdss
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      namespace: {{ required "mdss_gateway.referenceGrant.fromNamespace is required" $gw.referenceGrant.fromNamespace | quote }}
+  to:
+    - group: ""
+      kind: Secret
+      name: {{ required "mdss_gateway.referenceGrant.secret is required: an omitted name would grant access to every Secret in the namespace" $gw.referenceGrant.secret | quote }}
+{{- end }}
+{{- end }}

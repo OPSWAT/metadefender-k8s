@@ -7,15 +7,19 @@
 # Each entry in mdss_components may override these via its own `tag:` field.
 # When `tag:` is not set on a component, mdss_version is used as the default.
 # =============================================================================
-mdss_version: "4.6.1"
-mdplatform_version: "2.7.1"
+mdss_version: "4.7.1"
+mdplatform_version: "2.10.1"
 
 # Image tags for the two integrations that still ship a workload of their own.
 # Every other vendor is an in-process provider: the orchestrators compile the provider
 # assemblies in, and the scanning service loads them from the providers directory the
 # MDSS-flavoured scanning image bakes in. They have no image, no version and no workload.
-nfs_version: "2.4.1"
-smb_version: "2.4.1"
+nfs_version: "2.5.1"
+smb_version: "2.5.1"
+
+# Image tag of the web client (mdss_web, built and released by the mdss-frontend repo under its own
+# version line, so it is not mdss_version). Used by the webclient component below.
+web_version: "4.7.1"
 
 # Generate secrets for MDSS database username, password, postgres user and password
 mdss_generate_secrets: true
@@ -41,22 +45,10 @@ mdss-common-environment:
   PGMIGRATIONS_PORT: "27777"
   PGMIGRATIONS_HOST: "pgmigrations"
   PGMIGRATIONS_SCRIPTS_PATH: "/pgmigrations/ef_migrations"
-  PGMIGRATIONS_SCRIPTS_PATH_400: "/pgmigrations/ef_migrations_400"
-
-  # Skip MongoDB to PostgreSQL migration by default
-  SKIP_MONGO_TO_PG: "yes"
-  
-  # [DEPRECATED] Uncomment only when migrating data from MongoDB
-  # This defines the connection string to the db ( should be modified when using an external db)
-  MONGO_URL: "mongodb://mongodb:27017/MDCS"
-
-  # Some managed mongo db services require ignoring certificate errors 
-  MONGO_SSL_ALLOW_INVALID_CERTIFICATES: "false"
-
-  MONGO_CA_CERTIFICATE: ""
-  MONGO_DB: "MDCS"
-  MONGO_MIGRATIONS_HOST: "mongomigrations"
-  MONGO_MIGRATIONS_PORT: "27778"
+  # Migration history in the database and the services' wait for it, as on Linux. The startup page reads the history
+  # to show the migrations' progress. MDSS_VERSION, the version it records, comes from mdss_version (config-template.yml).
+  MIGRATION_HISTORY_ENABLED: "true"
+  MIGRATION_VERSION_VAR: "MDSS_VERSION"
 
   RABBITMQ_URI: "amqp://rabbitmq:5672"
   RABBITMQ_HOST: "rabbitmq"
@@ -104,6 +96,10 @@ mdss-common-environment:
   LICENSINGSERVICE_LISTENING_IP: "0.0.0.0"
   PRODUCT_NAME: "MetaDefender Storage Security"
   PRODUCT_NAME_SHORT: "MDSS"
+  # Deployment profile the configuration service stores on its first start against an empty
+  # database. It is written once and cannot be changed afterwards, and the service stops at
+  # startup when the value is missing. This chart deploys the on-premises product: keep on_premises.
+  PLATFORM_DEPLOYMENT_TYPE: "on_premises"
   SMBSERVICE_URL: "http://smbservice"
   NFSSERVICE_URL: "http://nfsservice"
   # by default we use 6002-6006 7002-7006 because we start 5 processes internally
@@ -183,7 +179,7 @@ mdss-common-environment:
   DISCOVERY_SERVICE_IGNORE_EMPTY_OBJECTS: "0"
 
   # This variable is used to ignore nfs hidden objects (0 - do not ignore, 1 - ignore)
-  DISCOVERY_SERVICE_NFS_SKIP_HIDDEN_OBJECTS: "0"
+  DISCOVERY_SERVICE_NFS_SKIP_HIDDEN_OBJECTS: "1"
 
   # This variable is used to define how much time should pass until we can discover a file that has failed previously, after 24 hours it shall be discovered again.
   DISCOVERY_SERVICE_REPROCESSING_FAILED_TIME_HOURS: "24"
@@ -225,7 +221,7 @@ mdss-common-environment:
   PROCESSES_POLLING_INTERVAL: "10"
   
   # discovery throttler to stop creating discovery events
-  DISCOVERY_THROTTLER_MAX_PENDING_FILES: "5000"
+  DISCOVERY_THROTTLER_MAX_PENDING_FILES: "10000"
   DISCOVERY_THROTTLER_DELAY_MILLISECONDS: "60000"
   DISCOVERY_THROTTLER_MAX_DELAY_MINUTES: "10"
   DISCOVERY_THROTTLER_MAX_RETRY_ATTEMPTS: "10"
@@ -370,7 +366,143 @@ mdss-common-environment:
   # Uncomment and set the following variables to configure proxy settings for all services.
   # HTTP_PROXY: "http://proxy_ip:proxy_port"
   # HTTPS_PROXY: "https://proxy_ip:proxy_port"
-  # NO_PROXY: "apigateway,core,discoveryservice,jobdispatcher,licensingservice,loadbalancerservice,loggingservice,mongodb,mongomigrations,node,notificationservice,pgmigrations,postgres,rabbitmq,redis,remediationsservice,scanningservice,smbservice,storagesservice,identityservice,webclient,workflowmanagerservice,nfsservice"
+  # NO_PROXY: "apigateway,configurationservice,core,discoveryservice,jobdispatcher,licensingservice,loadbalancerservice,loggingservice,node,notificationservice,pgmigrations,postgres,rabbitmq,redis,remediationsservice,scanningservice,smbservice,storagesservice,identityservice,webclient,workflowmanagerservice,nfsservice"
+
+  # Added with MetaDefender Storage Security 4.7.0.
+  # Seconds between heartbeats; a silent connection is dropped after about four missed ones (5 to 60).
+  RABBITMQ_HEARTBEAT_SECONDS: "10"
+  # Seconds between reconnect attempts while RabbitMQ is unreachable; services wait instead of exiting (1 to 60).
+  RABBITMQ_NETWORK_RECOVERY_INTERVAL_SECONDS: "10"
+  # Wait for RabbitMQ to confirm each publish; events with no caller that it does not confirm wait in the outbox
+  # (true or false).
+  RABBITMQ_PUBLISHER_CONFIRMS: "true"
+  PRODUCT_SENDER_ADDRESS: "mdss@opswat.com"
+  # License product ids the License service accepts (unset = any product id is accepted).
+  LICENSE_ACCEPTED_PRODUCT_IDS: "MDSS,MDSSC,MDSFT"
+  # Claim on an OPSWAT SSO (IdaaS) token that lists the user's deployments (unset = OPSWAT SSO grants no roles).
+  OPSWAT_SSO_DEPLOYMENTS_CLAIM_TYPE: "custom:MDSSC_deployments"
+  # User-Agent the Scanning service sends to MetaDefender Core for the rule lookup.
+  MD_CORE_USER_AGENT: "mdss"
+  # Microsoft Graph / SharePoint Online User-Agent sent as ISV|OPSWAT|<AppName>/<Version> so Microsoft can
+  # identify and prioritize this traffic under throttling. AppName defaults to MDSS. Leave the version empty to
+  # use MDSS_VERSION (then BUILD_VERSION). Invalid values fall back to the defaults.
+  GRAPH_ISV_APP_NAME: "MDSS"
+  # How many times a failed remediation action (copy, move, delete, tag, sanitized upload) is retried before the
+  # file shows Failed Remediation, POLLY_POST_ACTION_RETRY_TIME apart. Whole number, at least 1. Keep the retries,
+  # times the retry time, well under REMEDIATION_STUCK_TIMEOUT_HOURS: retries do not restart that clock.
+  REMEDIATION_RETRY_COUNT: "3"
+  # How many times one folder may be interrupted and resumed (0 disables resuming)
+  DISCOVERY_MAX_CRAWL_RESUMES: "5"
+  # This variable is used to ignore smb hidden objects, names starting with '.' (0 - do not ignore, 1 - ignore).
+  # Not read by smb_legacy.
+  DISCOVERY_SERVICE_SMB_SKIP_HIDDEN_OBJECTS: "1"
+  # Account scan batches (workflow manager). One leader ticks every SCAN_BATCH_ADMISSION_INTERVAL_SECONDS and
+  # starts batch units through the ordinary start path, growing a window of running units while the system is
+  # healthy and halving it once per pressure episode. Pressure clears after SCAN_BATCH_PRESSURE_CLEAR_TICKS clear
+  # ticks; the window grows only SCAN_BATCH_ADMISSION_WARMUP_SECONDS after its last growth. The start_discovery
+  # backlog of a priority that batches wait at counts as pressure from SCAN_BATCH_START_BACKLOG_HIGH until it
+  # falls to SCAN_BATCH_START_BACKLOG_LOW. The queue-depth fallback reads the
+  # DISCOVERY_THROTTLER_*_MAX_PENDING_FILES limits below. Invalid or non-positive values fall back to the defaults
+  # shown.
+  SCAN_BATCH_ADMISSION_INTERVAL_SECONDS: "10"
+  SCAN_BATCH_ADMISSION_INITIAL_WINDOW: "2"
+  SCAN_BATCH_ADMISSION_MAX_STARTS_PER_TICK: "25"
+  SCAN_BATCH_ADMISSION_WARMUP_SECONDS: "30"
+  SCAN_BATCH_PRESSURE_CLEAR_TICKS: "2"
+  SCAN_BATCH_START_BACKLOG_HIGH: "20"
+  SCAN_BATCH_START_BACKLOG_LOW: "5"
+  # Per-tick budgets, shared round-robin across tenants: storage listing pages (of SCAN_BATCH_SNAPSHOT_PAGE_SIZE
+  # units) while registering units, pending units cancelled per sweep (also the item chunk of a delete), scans
+  # deleted while draining deleted batches, and finished batches marked for deletion by report retention.
+  # Retention runs at most once an hour (and again on the next tick while a run uses a tenant's whole share), so
+  # its budget is per run.
+  SCAN_BATCH_SNAPSHOT_PAGE_SIZE: "500"
+  SCAN_BATCH_SNAPSHOT_PAGES_PER_TICK: "20"
+  SCAN_BATCH_CANCEL_SWEEP_CHUNK: "5000"
+  SCAN_BATCH_DELETE_SCANS_PER_TICK: "100"
+  SCAN_BATCH_RETENTION_BATCHES_PER_RUN: "100"
+  # Caps on concurrent scans. On-demand and scheduled scans share one count; polling RTP has its own. Event-based
+  # RTP, discovery-only workflows and RTPs that move or delete both allowed and blocked files are never capped. A
+  # missing or non-positive value falls back to the default shown here.
+  SCAN_CONCURRENCY_ON_DEMAND_TOTAL: "9"
+  SCAN_CONCURRENCY_ON_DEMAND_PER_PRIORITY: "3"
+  SCAN_CONCURRENCY_POLLING_RTP_TOTAL: "6"
+  SCAN_CONCURRENCY_POLLING_RTP_PER_PRIORITY: "2"
+  # Kill switch: set to true to lift every cap above. Default false (caps enforced).
+  SKIP_SCAN_CONCURRENCY_LIMITS: "false"
+  # Minutes a storage may refuse every request of one kind (listing, download, upload, delete, ...) with "too many
+  # requests" before that work fails, one variable per service; until then it is retried. A listing that reaches
+  # it fails the scan with "The storage has refused every listing request for 12 hours." Whole number, at least 1.
+  # Remove a variable (or leave it empty) and that service never gives up: refused work is retried for as long as
+  # the storage refuses it
+  DISCOVERY_STORAGE_THROTTLING_GIVE_UP_MINUTES: "720"
+  REMEDIATIONS_STORAGE_THROTTLING_GIVE_UP_MINUTES: "720"
+  STORAGES_STORAGE_THROTTLING_GIVE_UP_MINUTES: "720"
+  SCANNING_STORAGE_THROTTLING_GIVE_UP_MINUTES: "720"
+  # Seconds Discovery holds work a throttling storage refused before it goes back to its start queue; a shorter
+  # retry-after from the storage wins. Whole number, at least 1
+  DISCOVERY_THROTTLED_RETRY_SECONDS: "30"
+  # Remediation on a real-time scan waits instead of failing when the storage refuses a file because it is open
+  # (locked), and Remediation retries it once the file is closed. Read by Remediation at startup. The switch is
+  # off only for false (any case) or 0; with it off, a locked file fails as before and waiting actions fail at the
+  # next run On, the unsanitized original stays on the storage while the file is open (up to the maximum wait
+  # below) and the file shows Available. Every action waits, a blocked file's delete or move too: a blocked file
+  # stays on the storage as Available, with no failure alert, and the actions after the locked one wait with it;
+  # if the maximum wait ends first, they never run. Off, the file fails at once as Failed Remediation and the
+  # failure alerts go out, as in 4.6. Choose off to be alerted at once instead.
+  LOCKED_REMEDIATION_RETRY_ENABLED: "true"
+  # Minutes between two Remediation retry runs per tenant. Whole number, at least 1
+  LOCKED_REMEDIATION_RETRY_INTERVAL_MINUTES: "15"
+  # Minutes an action may wait after the file was first found locked; then it fails and the file shows Failed
+  # Remediation. Whole number, at least 1
+  LOCKED_REMEDIATION_RETRY_MAX_AGE_MINUTES: "1440"
+  # Minutes an in-process discovery listing may wait for the storage's next page before that folder is ended with
+  # a warning, so a storage call that never returns cannot keep a scan's discovery running. NFS and SMB batches
+  # use GRPC_BATCH_TIMEOUT_MINUTES instead. 1 to 1440.
+  DISCOVERY_LISTING_STALL_TIMEOUT_MINUTES: "30"
+  # Real-time discovery runs on its own EventBus module; its autoscaler raises this to its ceiling on the first
+  # busy tick.
+  RABBITMQ_DISCOVERY_RTP_PREFETCH_COUNT: "10"
+  # The rate-gated object hand-off runs on its own EventBus module; its prefetch bounds the hand-offs waiting on
+  # the rate limiter.
+  RABBITMQ_DISCOVERY_HANDOFF_PREFETCH_COUNT: "10"
+  # --- Notification ------------------------------------------------------------ Roles whose holders get the "new
+  # user registered" email besides the administrators (comma-separated).
+  NOTIFICATION_NEW_USER_RECIPIENT_ROLES: "SsoAdministrator"
+  # --- Scan admission ---------------------------------------------------------- Over the scan band, queued work
+  # can wait until the band resets, up to a year for a yearly band. A stopped scan's queued files must still be
+  # recognised as stopped then, so the marker outlives that.
+  STOPPED_EXECUTION_MARKER_TTL_HOURS: "8784"
+  # --- Remediations autoscaler (REMEDIATIONS_AUTOSCALER_ENABLED gates actuation only) --
+  REMEDIATIONS_AUTOSCALER_ENABLED: "true"
+  REMEDIATIONS_AUTOSCALER_MIN_PREFETCH: "1"
+  REMEDIATIONS_AUTOSCALER_MAX_PREFETCH: "50"
+  REMEDIATIONS_AUTOSCALER_INITIAL_PREFETCH: "10"
+  # Files-database pool probe: 0 critical pending means "the pool's max".
+  REMEDIATIONS_AUTOSCALER_FILESDB_POOL_WARNING_THRESHOLD: "90"
+  REMEDIATIONS_AUTOSCALER_FILESDB_POOL_CRITICAL_PENDING: "0"
+  # Listing gate: a folder is not listed, and the next page of a listing is not fetched, so the storage is not
+  # called and no events are generated, while object_discovery_finished for the scan's priority holds more than
+  # this (live broker depth). Re-checked after 1 s just over the limit, up to
+  # DISCOVERY_THROTTLER_LISTING_DELAY_SECONDS at twice the limit. Held while the broker blocks the connection; a
+  # held listing of a stopped scan is dropped. Real-time scans are not gated.
+  DISCOVERY_THROTTLER_LISTING_MAX_PENDING_FILES: "10000"
+  DISCOVERY_THROTTLER_LISTING_DELAY_SECONDS: "30"
+  # Hours between re-tests of every storage unit; every unit is also re-tested once when the Storages service
+  # starts. Whole hours, 0 to 8760. 0 turns the re-test off, the start-time one included.
+  STORAGE_RECHECK_INTERVAL_HOURS: "1"
+  # MDSS-15323: seconds between the Gateway lines listing the RabbitMQ queues with waiting messages; 0 = off.
+  RABBITMQ_QUEUE_DEPTH_LOG_INTERVAL_SECONDS: "300"
+  # The services a guardrail pause/resume is broadcast to, by event-bus service id: Discovery (7), its real-time
+  # module (10) and object hand-off module (11), and Scanning (1). A Discovery module left out keeps consuming on
+  # a full disk. Read by the Job Dispatcher, whose own default is Scanning alone.
+  GUARDRAILS_PAUSE_TARGET_SERVICE_IDS: "7,10,11,1"
+  # Discovery upload check (.NET SMB service only): files changed within the window are opened to check that no
+  # other client still writes them, with a time limit; older files are not opened. Window 0 turns the open off.
+  # Timeout 5-300 s. Waiting opens per share 1-64.
+  SMBSERVICE_DISCOVERY_UPLOAD_CHECK_WINDOW_MINUTES: "15"
+  SMBSERVICE_DISCOVERY_UPLOAD_CHECK_TIMEOUT_SECONDS: "60"
+  SMBSERVICE_DISCOVERY_UPLOAD_CHECK_MAX_WAITING: "16"
 
 # Set to true if the respective database engine should also be deployed
 deploy_with_mdss_db: true                 # Enable or disable the local in-cluster database, set to false when deploying with an external database service
@@ -440,14 +572,20 @@ deploymentStrategy:
     maxSurge: 1
     maxUnavailable: 0
 
-# Available storage providers:
-# - minikube-hostpath: Local storage on the current node using the minikube provisioner
-# - no-provisioner: WIP, Local storage using static Volumes
-# - hostPath
+# Storage for the data directory of the in-cluster database (postgres-mdss)
+# - hostPath: a folder on the node where the pod runs (default)
+# - pvc: a PersistentVolumeClaim from any StorageClass, set pvc.enabled or pvc.existingClaim
 storage_provisioner: hostPath
-storage_name: hostPath
-storage_node: minikube
 hostPathPrefix: mdss-storage-<APP_NAMESPACE>         # This is the absolute path on the node where to keep the database filesystem for persistance, <APP_NAMESPACE> is replaced with the current deployment namespace
+
+pvc:
+  enabled: false                        # Set to true to create a PVC for the database and use it instead of the hostPath folder
+  name: postgres-mdss-data              # Name of the PVC created by the chart
+  existingClaim: ""                     # Name of an existing PVC to use instead, the chart will not create one
+  storageClassName: ""                  # StorageClass of the PVC, leave empty to use the default StorageClass of the cluster
+  accessModes:
+    - ReadWriteOnce
+  size: 20Gi                            # Requested size of the PVC
 
 # Ingress settings for mdss
 mdss_ingress:
@@ -459,6 +597,28 @@ mdss_ingress:
   spec_className: false                 # true -> for adding class as spec || false -> for adding class as annotation. false for GKE as it needs to be as annotation.
   tls: false                            # Flag for set up tls section in ingress
   secret: mdss-tls                      # SecretName of the tls secret created to be used for ingress
+
+# Gateway API settings for mdss (optional alternative to mdss_ingress; both can be enabled side by side)
+# Requires the Gateway API CRDs (v1, Kubernetes 1.26+) and a Gateway controller in the cluster.
+# Not set by default, so nothing is rendered. See helm_charts/mdss-gateway-example.yml.
+# mdss_gateway:
+#   enabled: true                         # Render the HTTPRoute (and the optional resources below)
+#   host: <APP_NAMESPACE>-mdss.k8s        # Same meaning as mdss_ingress.host
+#   service: webclient                    # Backend Service, this should be left unchanged
+#   port: 80                              # Backend Service port
+#   # parentRefs:                         # Shared Gateway mode: attach the route to a Gateway owned by someone else
+#   #   - name: shared-gateway
+#   #     namespace: gateway-system
+#   #     sectionName: https
+#   # gateway:                            # Self-contained mode: the chart creates the Gateway too
+#   #   create: false
+#   #   className: nginx                  # GatewayClass of the controller, required when create is true
+#   #   tls: false                        # HTTPS listener terminating TLS with the secret below
+#   #   secret: mdss-tls
+#   # referenceGrant:                     # Allow a Gateway in another namespace to use the TLS secret in this one
+#   #   enabled: false
+#   #   fromNamespace: gateway-system
+#   #   secret: mdss-tls                  # Required: the only Secret the grant exposes
 
 # webclient nginx settings
 webclient_nginx:
@@ -484,6 +644,7 @@ ONBOARDING_FULL_NAME: null              # Full name of user that will be created
 # where {tag} comes from the component's `tag:` field (templated; e.g. "{{ .Values.mdplatform_version }}") and
 # defaults to `mdss_version` when unset. Components without `custom_repo: true` use their literal `image:` value.
 mdss_docker_repo: opswat
+imagePullSecrets: []
 
 imagePullPolicy: IfNotPresent
 
@@ -517,6 +678,7 @@ mdss_components:
       - port: 5432
     persistentDir: /var/lib/postgresql/data 
     is_db: true
+    shm_size: 1Gi                       # Size of the memory-backed /dev/shm, used by parallel queries; "" keeps the container runtime default (64 MB)
     args:
       - "postgres"
       - "-c"
@@ -559,7 +721,7 @@ mdss_components:
         maxSurge: 0
         maxUnavailable: 1
     custom_repo: true
-    image: mdcloudservices_pgmigrations
+    image: mdss_pgmigrations
     ports:
       - port: 27777
     resources:
@@ -579,12 +741,13 @@ mdss_components:
       rollingUpdate:
         maxSurge: 0
         maxUnavailable: 1
-    image: rabbitmq:4.3.5-alpine
+    image: rabbitmq:4.3.6-alpine
     enabled: true
     ports:
       - port: 5672
       - port: 15672
       - port: 15692
+    persistentDir: ""                  # /var/lib/rabbitmq keeps the queues and queued messages across pod restarts, see mdss-README.md
     mountConfig:
       configName: rabbitmq-config
       mountPath: /data/rabbitmq/advanced.config
@@ -597,6 +760,9 @@ mdss_components:
     env:
       - name: RABBITMQ_ADVANCED_CONFIG_FILE
         value: /data/rabbitmq/advanced.config
+      # The data folder is named after the node, and the default node name takes the pod name, which changes on every restart
+      - name: RABBITMQ_NODENAME
+        value: rabbit@localhost
     extra_labels:
       aws-type: fargate
     resources:
@@ -637,7 +803,7 @@ mdss_components:
   licensingservice:
     name: licensingservice
     custom_repo: true
-    image: mdcloudservices_licensing
+    image: mdp_licensing
     tag: "{{ .Values.mdplatform_version }}"
     ports:
       - port: 5000
@@ -667,7 +833,7 @@ mdss_components:
         - folder_discovery_queue_Medium
         - folder_discovery_queue_Low
     custom_repo: true
-    image: mdcloudservices_discovery
+    image: mdss_discovery
     extra_labels:
       aws-type: fargate
     resources:
@@ -691,13 +857,16 @@ mdss_components:
         - object_scan_instance_result_queue_Medium
         - object_scan_instance_result_queue_Low
     custom_repo: true
-    image: mdcloudservices_scanning
-    # The MDSS FLAVOUR of the platform scanning image. The bare mdplatform_version tag is
-    # the generic, vendor-free base: it ships /app/providers empty on purpose, so a chart
-    # deployed against it fails every download with "No in-process storage provider is
-    # registered for protocol '<x>'". The "-mdss" suffixed tag is the same image with the
-    # provider assemblies layered in.
-    tag: "{{ .Values.mdplatform_version }}-mdss"
+    # The MDSS FLAVOUR of the platform scanning image: md-platform's generic mdp_scanning
+    # ships /app/providers empty on purpose, so a chart deployed against it fails every
+    # download with "No in-process storage provider is registered for protocol '<x>'".
+    # mdss_scanning is the same image with the provider assemblies layered in, tagged with
+    # mdss_version.
+    image: mdss_scanning
+    env:
+      # A restarted replica holds scans until Discovery's next scan limit (sent every 15 s), for up to 180 s
+      - name: SCANNING_ADMISSION_STARTUP_HOLD_SECONDS
+        value: "180"
     extra_labels:
       aws-type: fargate
     resources:
@@ -709,7 +878,23 @@ mdss_components:
   notificationservice:
     name: notificationservice
     custom_repo: true
-    image: mdcloudservices_notification
+    image: mdp_notification
+    tag: "{{ .Values.mdplatform_version }}"
+    extra_labels:
+      aws-type: fargate
+    resources:
+      requests:
+        memory: "0.75Gi"
+        cpu: "0.4"
+        ephemeral-storage: "7Gi"
+
+  # Holds the settings the other services share (tenants, encryption key, certificates,
+  # onboarding state). It talks to them over RabbitMQ only, so it has no port and no Service.
+  # Only one replica is active at a time; any other replica waits as a standby.
+  configurationservice:
+    name: configurationservice
+    custom_repo: true
+    image: mdp_configuration
     tag: "{{ .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
@@ -722,7 +907,7 @@ mdss_components:
   jobdispatcher:
     name: jobdispatcher
     custom_repo: true
-    image: mdcloudservices_job-dispatcher
+    image: mdp_job-dispatcher
     tag: "{{ .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
@@ -735,7 +920,7 @@ mdss_components:
   loggingservice:
     name: loggingservice
     custom_repo: true
-    image: "mdcloudservices_logging"
+    image: "mdp_logging"
     tag: "{{ .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
@@ -757,7 +942,7 @@ mdss_components:
         - object_not_scanned_queue_Medium
         - object_not_scanned_queue_Low
     custom_repo: true
-    image: mdcloudservices_remediations
+    image: mdss_remediations
     extra_labels:
       aws-type: fargate
     resources:
@@ -769,7 +954,7 @@ mdss_components:
   storagesservice:
     name: storagesservice
     custom_repo: true
-    image: mdcloudservices_storages
+    image: mdss_storages
     extra_labels:
       aws-type: fargate
     resources:
@@ -781,7 +966,7 @@ mdss_components:
   workflowmanagerservice:
     name: workflowmanagerservice
     custom_repo: true
-    image: mdcloudservices_workflowmanager
+    image: mdss_workflowmanager
     extra_labels:
       aws-type: fargate
     resources:
@@ -793,7 +978,7 @@ mdss_components:
   apigateway:
     name: apigateway
     custom_repo: true
-    image: mdcloudservices_api
+    image: mdss_api
     env:
       # Derived from APIGATEWAY_PORT so Kestrel, the Service and the webclient
       # gate can never disagree about the port. Leaving this as a bare
@@ -818,7 +1003,14 @@ mdss_components:
   webclient:
     name: webclient
     custom_repo: true
-    image: mdcloudservices_web
+    image: mdss_web
+    tag: "{{ .Values.web_version }}"
+    env:
+      # the startup page names it in the kubectl commands it suggests
+      - name: POD_NAMESPACE
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.namespace
     ports:
       - port: 443
       - port: 80
@@ -833,11 +1025,45 @@ mdss_components:
         memory: "3Gi"
         cpu: "1.0"
         ephemeral-storage: "7Gi"
+    # The probes check this pod only, never the rest of the stack: the startup page shows the
+    # migration and the services while they start, so it must stay served however long they take.
+    # Ready while nginx has a page (the startup page or the console) and answers. Alive while nginx
+    # answers a static file itself, without the API gateway or the database, so a long migration
+    # never restarts it. See "Deployment strategy" in the README.
+    readinessProbe:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - '[ -s "${MDSS_HTML_ROOT:-/usr/share/nginx/html}/index.html" ] && wget -q -T 2 -O /dev/null "http://127.0.0.1:${WEBCLIENT_HTTP_PORT:-80}/index-startup.html"'
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+    livenessProbe:
+      exec:
+        command:
+          - /bin/sh
+          - -c
+          - 'wget -q -T 4 -O /dev/null "http://127.0.0.1:${WEBCLIENT_HTTP_PORT:-80}/index-startup.html"'
+      initialDelaySeconds: 30
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 3
+    # The Ingress controller keeps sending requests to a stopping pod for a few seconds after it
+    # has left the Service, so nginx serves them for 10 s more before it stops
+    lifecycle:
+      preStop:
+        exec:
+          command: ["/bin/sh", "-c", "sleep 10"]
+    # nginx stops within a second; a hung one is killed 15 s after its liveness restart, not 30 s
+    customPodDefinitions:
+      terminationGracePeriodSeconds: 15
 
   identityservice:
     name: identityservice
     custom_repo: true
-    image: mdcloudservices_identityservice
+    image: mdp_identityservice
     tag: "{{ .Values.mdplatform_version }}"
     ports:
       - port: 7001
@@ -847,54 +1073,6 @@ mdss_components:
       requests:
         memory: "1.5Gi"
         cpu: "0.8"
-        ephemeral-storage: "7Gi"
-
-# ======================================= MONGOMIGRATIONS MODULE ================================================
-  mongodb:
-    name: mongodb
-    # Single instance by design: never autoscaled, and never two copies at once
-    # (maxSurge 0 stops the old pod before the new one starts, like Recreate)
-    hpa:
-      enabled: false
-    strategy:
-      type: RollingUpdate
-      rollingUpdate:
-        maxSurge: 0
-        maxUnavailable: 1
-    module_name: mongomigrations
-    image: mongo:7.0
-    ports:
-      - port: 27017
-    persistentDir: /data/db
-    is_db: true
-    resources:
-      requests:
-        memory: "2Gi"
-        cpu: "0.5"
-        ephemeral-storage: "7Gi"
-  
-  mongomigrations:
-    name: mongomigrations
-    # Single instance by design: never autoscaled, and never two copies at once
-    # (maxSurge 0 stops the old pod before the new one starts, like Recreate)
-    hpa:
-      enabled: false
-    strategy:
-      type: RollingUpdate
-      rollingUpdate:
-        maxSurge: 0
-        maxUnavailable: 1
-    module_name: mongomigrations
-    custom_repo: true
-    image: mdcloudservices_mongo-migrations
-    command: ["/bin/sh","-c"]
-    args: ['cd /mongomigrations && sh ./migrations.sh 134']
-    ports:
-      - port: 27778
-    resources:
-      requests:
-        memory: "0.125Gi"
-        cpu: "0.010"
         ephemeral-storage: "7Gi"
 
   # ======================================= SMB MODULE ================================================
