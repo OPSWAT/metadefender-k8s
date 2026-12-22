@@ -17,7 +17,7 @@ There is no Ingress or HorizontalPodAutoscaler template — exposure and scaling
 
 - A Kubernetes cluster and `kubectl`/`helm` (Helm 3) configured against it
 - A MetaDefender Cluster license key (`secrets.LICENSE_KEY`) — contact sales-inquiry@opswat.com if you don't have one
-- Access to the container images referenced by `DOCKER_REPO`/`MDCLS_VERSION` (default `opswat/metadefendercluster-debian:<component>-2.11.0`); set `imagePullSecrets` if the registry is private
+- Access to the container images referenced by `DOCKER_REPO`/`MDCLS_VERSION` (default `opswat/metadefendercluster-debian:<component>-2.12.0`); set `imagePullSecrets` if the registry is private
 - If you disable the bundled PostgreSQL/Redis/RabbitMQ (recommended for production, see below), reachable endpoints for your own instances
 
 ## Installation
@@ -100,7 +100,7 @@ For anything beyond a smoke test, put it behind your own Ingress/LoadBalancer �
 | Key | Default | Notes |
 |---|---|---|
 | `DOCKER_REPO` | `opswat/metadefendercluster-debian` | Image repo prefix; images are tagged `<repo>:<component>-<version>` |
-| `MDCLS_VERSION` | `2.11.0` | Default image tag for every component |
+| `MDCLS_VERSION` | `2.12.0` | Default image tag for every component |
 | `imagePullPolicy` | `IfNotPresent` | Overridable per component |
 | `imagePullSecrets` | *(commented out)* | Set for private registries |
 
@@ -120,7 +120,7 @@ For anything beyond a smoke test, put it behind your own Ingress/LoadBalancer �
 | | `postgres.image` | `postgres:16` | |
 | | `postgres.persistence.enabled` | `false` | PVC carries `helm.sh/resource-policy: keep` when enabled, so it survives `helm uninstall` |
 | Redis | `redis.enabled` | `true` | Set `false` to use an external cache |
-| | `redis.image` | `redis:8` | |
+| | `redis.image` | `redis:8.12.2-alpine` | Exact version tag. A digest (`@sha256:…`) is fine online, but breaks offline installs: an imported image has no registry digest |
 | RabbitMQ | `rabbitmq.enabled` | `true` | Set `false` to use an external broker |
 | | `rabbitmq.image` | `rabbitmq:4.2.5-management` | AMQP port `5672`, management UI `15672` |
 
@@ -146,6 +146,52 @@ Rows marked *generated* are filled in by the chart when left empty (see [Generat
 | `ADMIN_PASSWORD` | `admin` | Bootstrap admin account password |
 | `ADMIN_APIKEY` | `''` → *generated* | Identity Service bootstraps the admin account with it, and Control Center, File Storage and the workers all authenticate their registration calls with the same value. Must be 36 hex chars, ≥10 digits, ≥10 letters, no run of 4+ of either class — the generated one satisfies all four |
 | `LICENSE_KEY` | *not set* → *live Secret value, else empty* | Required for a usable deployment, and the **source of truth** for licensing — Control Center reconciles its license list to exactly the resolved value on every start. Deliberately has no default and no generated fallback: not specifying it keeps whatever the Secret already holds, while setting it to `''` means *remove all licenses*. See [Changing the license key](#changing-the-license-key) |
+
+### `control-center.logger`
+
+The logger setting (Settings → Logger), owned by the chart when set. Leave it `{}` and Control Center never touches the logger setting; the page keeps full control.
+
+As soon as `default` or `types` is present, Control Center makes the logger setting match it **on every start**:
+
+- `default` is written from these values; a field left out takes its built-in value (`default: {}` resets Default).
+- each type under `types` is written; a section it doesn't touch is inherited from Default.
+- every other entry is deleted: types not listed and all per-worker and per-instance overrides.
+- **log file levels are always kept.** They are not part of these values: Default's, each type's, each worker's and each instance's log file level stays as it was set in the page or by `workers.<name>.logLevel`, and an entry that holds one is reduced to it instead of deleted.
+- any other edit made in the page lasts until the next Control Center restart.
+
+```yaml
+control-center:
+  logger:
+    default:
+      syslog:
+        servers:
+          - tcps://siem.example.com:6514
+          - udp://10.0.0.5:514
+        level: info
+      logFormat: rfc5424
+    types:
+      ometascan:
+        syslog:
+          level: debug
+        splunk:
+          servers: [tcps://splunk.example.com:6514]
+      api-gateway:
+        syslog:
+          level: warning
+```
+
+| Field | Values |
+|---|---|
+| `syslog.servers` / `splunk.servers` | list of up to 16 `udp\|tcp\|tcps://host:port` URLs; `[]` turns the output off for that entry |
+| `syslog.level` / `splunk.level` | `dump`, `debug`, `extinfo`, `info`, `warning`, `error` |
+| `syslog.allowSelfSignedCert` / `splunk.allowSelfSignedCert` | `true` / `false` |
+
+`level` and `allowSelfSignedCert` apply to every server in that output.
+| `logFormat` | `default`, `cef`, `rfc5424`, `rfc3164` |
+
+Types: `ometascan`, `api-gateway`, `callback-service`, `download-service`, `control-center`, `identity-service`, `filestorage`, `worker`. A non-empty `splunk.servers` also turns on the four Splunk log-id overrides, as the page does.
+
+The chart rejects an unknown key, type or field and an invalid value at `helm install`/`upgrade` time. The values reach Control Center as one env var, `LOGGER_CONFIG`, on its pod only, so a `helm upgrade` that changes nothing but the logger values restarts only the Control Center pod; the other services receive the new setting live.
 
 ### `env` (renders the shared `mdcluster-config` ConfigMap)
 
@@ -209,6 +255,60 @@ workers:
 
 `helm upgrade`/`helm install` as usual. There is no self-signed fallback — leaving `secretName` unset while `enabled: true` fails the chart render, and the container fails to start if the mounted cert/key can't be read.
 
+### Connecting to TLS-only PostgreSQL, Redis and RabbitMQ
+
+Control Center and Identity Service can connect to external, TLS-only backends. Each entry under `backendTls` maps to one connection:
+
+| Entry | Pod | Env prefix | Connection |
+|---|---|---|---|
+| `controlCenterDb` | control-center | `CONTROL_CENTER_DB` | Control Center database (also the cluster database of deployed instances) |
+| `identityDb` | identity-service | `IDENTITY_DB` | Identity database |
+| `datalake` | control-center | `DATALAKE` | Datalake PostgreSQL |
+| `warehouse` | control-center | `WAREHOUSE` | Warehouse PostgreSQL |
+| `redis` | control-center | `REDIS` | Redis cache |
+| `rabbitmq` | control-center | `RABBITMQ` | RabbitMQ broker |
+
+| Key (per entry) | Default | Notes |
+|---|---|---|
+| `backendTls.<entry>.enabled` | `false` | Sets `<prefix>_SECURE=true` |
+| `backendTls.<entry>.verify` | `true` | Sets `<prefix>_SSL_VERIFY`. `false` encrypts without verifying the server |
+| `backendTls.<entry>.caSecret.name` | *(empty)* | Secret holding the CA PEM; mounted at `/run/secrets/backend-ca/<entry>/ca.crt` and passed as `<prefix>_CA_CERT`. Empty = system trust store |
+| `backendTls.<entry>.caSecret.key` | `ca.crt` | Key inside that Secret |
+
+The bundled `postgres`, `redis` and `rabbitmq` do not serve TLS, so enabling an entry together with the matching `*.enabled: true` fails the render. Set the bundled backend to `enabled: false` and point `env`/`secrets` at your own servers.
+
+Every Control Center entry except `warehouse` is also passed to the instances Control Center deploys (workers, MD Core), so a changed CA needs a redeploy of those instances.
+
+Create the CA Secret from the PEM of the CA that signed the server certificate:
+
+```console
+kubectl create secret generic pg-ca --from-file=ca.crt=./pg-ca.pem
+```
+
+```yaml
+postgres: { enabled: false }
+backendTls:
+  controlCenterDb: { enabled: true, caSecret: { name: pg-ca } }
+  identityDb:      { enabled: true, caSecret: { name: pg-ca } }
+  datalake:        { enabled: true, caSecret: { name: pg-ca } }
+  warehouse:       { enabled: true, caSecret: { name: pg-ca } }
+```
+
+Notes:
+
+- **Verification (PostgreSQL)** — with `verify: true` and a CA, a DNS host name is verified fully (chain and name). An IP-literal host skips only the name check, and only when a CA is given; the chain is still verified. With no CA the system trust store is used and the name check always applies, IP or not.
+- **Verification (Redis and RabbitMQ)** — an IP-literal host always skips the name check, with or without a CA; the chain is still verified. A DNS host is verified fully.
+- **One CA per backend type** — when several datalake (or Redis/RabbitMQ) servers are listed, their certificates must all chain to the same CA, because one CA is shipped per backend type to deployed instances. When a CA is configured, only that CA is trusted (public roots are not), for PostgreSQL in every component.
+- **Give a CA whenever `verify` is on.** Without one, Control Center, Identity and MD Core use the bundled OpenSSL trust store, whose location may not exist in the image, while the Callback and Download services use built-in public roots, so the same certificate can pass in some components and fail in others. A private CA is not in either store anyway.
+- **Never set `PGSSLMODE`** in `env`, the ConfigMap or a worker pod. It would also hit MD Core's bundled local PostgreSQL, which has no TLS. The chart does not set it; the image applies it to the one-off `md-cluster-dbready` run only.
+- **MD Core** verifies too: Control Center passes the datalake and cluster-database TLS settings and CA to each MD Core instance.
+- **Enable, change or disable backend TLS only with no instances deployed.** Service TLS settings (`datalake`, `warehouse`, `redis`, `rabbitmq`) are stored in Control Center and applied by the import on its start, which returns `409` while any instance exists; editing the service in the Control Center UI or API is refused with `409` the same way. A stale stored setting is not refreshed: instances keep getting the old CA (`UnknownIssuer`) while Control Center's own connections read the new path, and removing a CA volume makes Control Center restart-loop. `controlCenterDb` and `identityDb` come from the ignition on every start, but instances still need the cycle below to get a new `controlCenterDb` CA. In this chart each worker pod deploys its instance on start and undeploys on stop, so "no instances" means `workers.<name>.replicas: 0` (a UI undeploy is undone when a worker pod restarts). Use three separate upgrades; combining 1 and 2 makes the new Control Center import while instances still exist (`409` again):
+  1. `helm upgrade` with every `workers.<name>.replicas: 0`. Wait until the worker pods are gone and Control Center lists no instances.
+  2. `helm upgrade` with the `backendTls` change. For a CA rotation in the same Secret name, run `kubectl rollout restart deployment/control-center` instead, plus `deployment/identity-service` when `identityDb` uses that Secret (changing only Secret content does not restart either pod, and the mounted file is not refreshed in a running pod). Confirm the Control Center log shows "imported service connections", not the `409` line.
+  3. `helm upgrade` restoring the replicas.
+
+  To recover from the restart loop: restore the previous `backendTls` entry and Secret, `helm upgrade` (Control Center comes up), scale workers to 0 and wait, apply the TLS change in its own upgrade, then restore the replicas.
+
 ## Production configuration
 
 - **License key** — `secrets.LICENSE_KEY` is empty by default; the deployment isn't usable without it. It is also the single source of truth: Control Center reconciles its license list to it on every start, so a license added by hand in the Control Center UI is removed the next time Control Center restarts. Manage licenses through this value, not through the UI. If `mdcluster-secrets` is populated by an external controller instead of by chart values, read the limitation in [Changing the license key](#changing-the-license-key) before your first upgrade — a client-side render with no key in values resolves to an empty key, which removes every license.
@@ -227,8 +327,10 @@ workers:
 ## Upgrading
 
 ```console
-helm upgrade mdcluster ./mdcluster --namespace mdcluster --reuse-values
+helm upgrade mdcluster ./mdcluster --namespace mdcluster --reset-then-reuse-values
 ```
+
+Use `--reset-then-reuse-values` (Helm 3.14 or later), not `--reuse-values`: it keeps the values you set yourself but takes the new chart's defaults, such as a newer pinned infrastructure image. `--reuse-values` keeps every value from the previous release, chart defaults included.
 
 Bumping `MDCLS_VERSION` (or an individual `workers.<name>.version`) rolls the worker StatefulSets, and each new worker pod uploads its baked-in installer and triggers the upgrade of its instance type to that version. There is no separate upgrade hook or Job to opt into.
 
@@ -237,7 +339,7 @@ Bumping `MDCLS_VERSION` (or an individual `workers.<name>.version`) rolls the wo
 `secrets.LICENSE_KEY` is the source of truth for the cluster's licensing. Change it and upgrade as usual:
 
 ```console
-helm upgrade mdcluster ./mdcluster --namespace mdcluster --reuse-values \
+helm upgrade mdcluster ./mdcluster --namespace mdcluster --reset-then-reuse-values \
   --set secrets.LICENSE_KEY='<new-key>'
 ```
 
@@ -310,4 +412,6 @@ Persistent volumes (if persistence was enabled) are kept (`helm.sh/resource-poli
 - **`Error: execution error ... a dedicated service is only supported for "api-gateway"`** — remove `workers.<name>.service` for any worker other than `api-gateway`.
 - **`Error: execution error ... tls is only supported for "api-gateway"`** — remove `workers.<name>.tls` for any worker other than `api-gateway`.
 - **`Error: execution error ... secretName is required when tls.enabled is true (no self-signed fallback)`** — set `secretName` on `control-center.tls` (or `workers.api-gateway.tls`) to an existing `kubernetes.io/tls` Secret; there is no auto-generated fallback for these two components.
+- **Control Center / Identity log `certificate verify failed`, or a worker reports `UnknownIssuer`** — the CA does not match the server certificate. Check that `backendTls.<entry>.caSecret` holds the CA that signed the server certificate (`openssl s_client -connect <host>:<port> -starttls postgres -CAfile ca.pem` for PostgreSQL). For a PostgreSQL IP-literal host a CA must be given. If instances are already deployed, follow the three-step procedure in the TLS section (scale workers to 0, change TLS or restart Control Center, restore replicas); a redeploy alone ships the old CA.
+- **Control Center restart-loops after disabling backend TLS or clearing `caSecret.name`** — the CA volume is gone while the stored setting still names it: libpq (datalake/warehouse) logs `root certificate file "/run/secrets/backend-ca/<entry>/ca.crt" does not exist`; Redis and RabbitMQ log a different CA-file error. Enabling TLS with instances deployed instead logs a connection / SSL-required failure (plaintext connection to a TLS-only server), and a same-Secret CA rotation gives `UnknownIssuer` on the instances, not a restart loop. Follow the warning and recovery steps in [Connecting to TLS-only PostgreSQL, Redis and RabbitMQ](#connecting-to-tls-only-postgresql-redis-and-rabbitmq).
 - **Control Center can't reach a worker** — check `env.WORKER_SERVICE_NAMESPACE`/`WORKER_LISTEN_PORT`; both sides read them from the same `mdcluster-config` ConfigMap.
