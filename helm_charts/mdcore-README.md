@@ -531,6 +531,14 @@ The entire deployment can be customized by overwriting the chart's default confi
 - In a production environment it's recommended to use an external service for the database (like Amazon RDS) and set `deploy_with_core_db` to false in order to not deploy an in-cluster database
 - The deployed MD Core pod has a startup container that will wait for a database connection before allowing MD Core to start
 
+### Configuration changes roll the pods
+
+The pods read their settings as environment variables at startup, so they must be restarted to pick up a change. The chart does this itself: each md-core pod template carries a `checksum/config` annotation (a hash of the chart's ConfigMaps: `env`, `MDCORE_*`, `STORAGE_PATH`, `MD_INSTANCE_SLOT*`, `CONFIG_IMPORT_*`), and the pods that read the license key also carry `checksum/license-key` (a SHA-256 of `mdcore_license_key`, never the key itself). When one of these values changes, `helm upgrade` (or Flux / ArgoCD) changes the pod template and Kubernetes does a rolling restart; no `kubectl rollout restart` is needed. `postgres-core` carries no checksum: it does not use these settings, and with its RollingUpdate strategy a restart would start a second PostgreSQL on the same ReadWriteOnce volume. Values that do not change leave the hashes as they are, so a sync with no change does not restart anything.
+
+Not covered:
+- The generated credentials (`db_password`, `mdcore_password`, `mdcore_api_key`, ...). They are only used to set up the database and MD Core on the first start, and ArgoCD renders them at random on every sync (it has no Helm `lookup`), so hashing them would restart the pods on every sync.
+- `additional_secrets`, and ConfigMaps and Secrets the chart does not create (`mountConfig`, `extraVolumes`, TLS Secrets). Restart the pods yourself after changing them, or use a tool such as [Reloader](https://github.com/stakater/Reloader).
+
 ### Storage and stateless design
 
 | Component | Persistent data | Default mount | Environment variable |
@@ -567,7 +575,7 @@ Example:
 helm upgrade --install my_mdcore ./helm_charts/mdcore \
   --set env.UPGRADE_DB=true \
   --set env.MDCORE_UPGRADE_FROM_DB_NAME=metadefender_core \
-  --set core_components.md-core.image=opswat/metadefendercore-debian:5.24.2
+  --set core_components.md-core.image=opswat/metadefendercore-debian:5.25.0
 ```
 
 When `env.UPGRADE_DB` is `false` (default), behaviour is unchanged — DB upgrade runs inside the main container on first start.
@@ -586,6 +594,502 @@ helm install mdcore ./mdcore -f mdcore-statefulset-values.yml   # with persisten
 ```
 
 A running workload cannot change kind in place, and a live StatefulSet rejects changes to `volumeClaimTemplates`: reinstall, or delete the old Deployment/StatefulSet first (`kubectl delete statefulset md-core --cascade=orphan` keeps the pods).
+
+## Backup/restore ready deployment (built-in database)
+
+`mdcore-dr-values.yml` runs every md-core pod with MD Core's built-in PostgreSQL (`MDCORE_DB_MODE: "1"`, `MDCORE_DB_TYPE: local`) and no `postgres-core`. All the state of an instance lives under `/opt/ometascan/core_data`, which the file puts on one PVC per replica through the StatefulSet:
+
+| Path under `/opt/ometascan/core_data` | Content |
+| ------------------------------------- | ------- |
+| `var/lib/ometascan/pg_data` | The database: configuration, scan history, users |
+| `var/lib/ometascan/quarantine`, `sanitized`, `dlp`, `filestore` | Quarantined, sanitized and DLP-processed files |
+| `var/lib/ometascan/engines` | Engines and definitions |
+| `ometascan_postgres.cat`, `ometascan_postgres.dat` | Encrypted credentials of the built-in database |
+
+A snapshot of that PVC holds the database and its files at the same point in time, so a backup of the namespace (Secrets, ConfigMaps, StatefulSet and PVCs) with a tool such as Velero contains everything an instance needs. Restoring it into another cluster or region also requires:
+
+- **Volume data the destination can read.** A plain CSI snapshot stays on the source storage backend. Enable Velero's snapshot data movement (`snapshotMoveData` / `--snapshot-move-data`, with the node agent installed) so the data is copied into the backup storage location, or use a snapshot backend the destination can reach.
+- **Matching storage on the destination.** A compatible CSI StorageClass (map a different name with Velero's change-storage-class ConfigMap) and access to the same object storage, replicated to the destination region.
+- **A validated procedure.** Run a restore drill and check that MD Core starts with its configuration, scan history and quarantined files before you rely on it.
+
+```console
+helm install mdcore ./mdcore -f mdcore-dr-values.yml --set mdcore_license_key=<KEY>
+```
+
+- Each replica is an independent MD Core with its own database, history and license activation. Configuration is not shared between replicas: apply it to each one, for example with the configuration import (`MDCORE_CONFIG_IMPORT_FILE`).
+- With `MDCORE_DB_TYPE: local` the chart leaves out the `check-db-ready` initContainer, because the database only starts inside the md-core container. Other initContainers are kept.
+- Use a StorageClass backed by a CSI driver: `hostPath` volumes cannot be backed up by Velero.
+
+## Service mesh (opt-in)
+
+The chart can run MD Core inside an Istio service mesh with mutual TLS. Everything is
+**off by default**: with `mesh.enabled: false` the chart renders exactly what it rendered
+before mesh support existed. The chart does **not** install Istio or Linkerd — install the
+mesh first, the same way the Gateway API recipes expect Gateway API CRDs to be present.
+
+```console
+helm install my_mdcore ./mdcore -f mdcore-istio-sidecar-values.yml   # sidecar mode
+helm install my_mdcore ./mdcore -f mdcore-istio-ambient-values.yml   # ambient mode
+```
+
+> Not to be confused with `mdcore-gateway-istio-values.yml`, which puts MD Core **behind** an
+> Istio ingress Gateway (Gateway API) and says nothing about mTLS between workloads. The two are
+> independent and can be combined: the gateway recipe handles north-south traffic, the recipes
+> here handle east-west traffic inside the mesh.
+
+### Supported versions
+
+| Component | Requirement | Why |
+|-----------|-------------|-----|
+| Kubernetes | **>= 1.33** | `SidecarContainers` is **GA** from 1.33, so native sidecars need no Istio flag (alpha 1.28, beta 1.29-1.32) |
+| Istio | **>= 1.27** | 1.27 is the first release whose injector enables native sidecars **by default** (`ENABLE_NATIVE_SIDECARS` was opt-in up to 1.26). The proxy must start before `check-db-ready` |
+
+**Both halves are required, and the chart can only check one of them.** Native sidecar
+injection happens when Kubernetes is 1.33+ *and* Istio is 1.27+. The chart sees the
+Kubernetes version and refuses below 1.33; it cannot see the istiod version, so Istio
+1.26 or older on a 1.33+ cluster renders without complaint and then deadlocks exactly the
+same way. On such a pairing, install Istio with `ENABLE_NATIVE_SIDECARS=true` and set
+`mesh.nativeSidecars: true`, or move to Istio 1.27+.
+
+Istio 1.22 is a hard floor regardless: the chart emits `PeerAuthentication` as
+`security.istio.io/v1`, which 1.21 and older do not serve (they serve `v1beta1` only), so
+`mtls.create: true` there fails with "no matches for kind".
+
+Verified on Kubernetes 1.31 (below the floor, reproduces the deadlock) and 1.36.5
+(above it, no flag needed). At the time of writing, upstream supports
+1.35-1.37; EKS and AKS offer 1.35-1.37 in standard support; GKE serves 1.35 stable,
+1.36 regular and 1.37 rapid — so the 1.33 floor costs nothing on any managed platform.
+
+**On Kubernetes 1.29-1.32** (below the floor), the injector does **not** emit native
+sidecars even on Istio 1.27+ — verified on Istio 1.27.0 with Kubernetes 1.31, where the
+stock `istioctl install` still injects `istio-proxy` as a regular container. The same
+applies on any Kubernetes version when Istio is 1.26 or older. There, install or
+upgrade Istio with the flag set:
+
+```console
+istioctl install --set profile=default \
+  --set values.pilot.env.ENABLE_NATIVE_SIDECARS=true
+```
+
+Verify it took effect — `istio-proxy` must appear under `initContainers` with
+`restartPolicy: Always`, ahead of `check-db-ready`:
+
+```console
+kubectl -n <ns> get pod -l app=md-core \
+  -o jsonpath='{range .spec.initContainers[*]}{.name}{" "}{.restartPolicy}{"\n"}{end}'
+# istio-init
+# istio-proxy Always      <- native sidecar
+# check-db-ready
+```
+
+This floor is not cosmetic. md-core waits for its database in a `check-db-ready`
+initContainer. Under classic sidecar injection every initContainer runs to completion
+*before* any regular container starts, and `istio-proxy` is a regular container — so that
+probe runs with no mesh, is refused by the database's inbound sidecar under
+`PeerAuthentication` STRICT, and the pod sits in `Init:0/2` printing `waiting for database`
+indefinitely. This is not theoretical - it reproduces on a stock Istio install. Native
+sidecar containers start the proxy first and the probe then logs
+`postgres-core:5432 - accepting connections`.
+
+Ambient mode is unaffected: nothing is injected into the pod, ztunnel captures traffic at
+the node, so initContainers are meshed like any other traffic. Ambient needs a ztunnel
+DaemonSet, so it is **not** available on AWS Fargate — use sidecar mode there.
+
+### Enabling mTLS
+
+```yaml
+mesh:
+  enabled: true
+  mtls:
+    create: true     # render a namespace-wide PeerAuthentication
+    mode: STRICT     # STRICT | PERMISSIVE | DISABLE
+```
+
+Injection itself is driven by **namespace labels**, which live outside this chart:
+
+```console
+kubectl label namespace <ns> istio-injection=enabled          # sidecar mode
+kubectl label namespace <ns> istio.io/dataplane-mode=ambient  # ambient mode
+```
+
+Because of that, `mesh.enabled: false` is not a safety switch — it controls only what the
+chart renders. A namespace labelled for injection still gets sidecars, and the deadlock
+above still applies there.
+
+#### STRICT breaks direct LoadBalancer and NodePort access
+
+Under `STRICT`, MD Core only accepts connections that carry a mesh identity. A cloud load
+balancer is not a mesh workload, so its traffic arrives as plaintext from outside the mesh
+and md-core's inbound proxy drops it. **Every `mdcore-*-values.yml` recipe that sets
+`service_type: LoadBalancer` loses external access the moment `mesh.mtls.create` is enabled**,
+and it fails silently — the load balancer provisions, health checks are irrelevant, and
+clients simply get no response.
+
+Measured on AKS with an internal load balancer, three probes against the same Service:
+
+| Client | Target | Result |
+|--------|--------|--------|
+| pod **in** the mesh | Service ClusterIP | `200` |
+| pod **outside** the mesh | Service ClusterIP | no response |
+| pod **outside** the mesh | load balancer IP | no response |
+
+The load balancer is working correctly; mTLS is doing exactly what it was asked to do. The
+same applies to `NodePort`, and to `kubectl port-forward` only by accident — that arrives over
+loopback, which Istio does not capture, so it keeps working and is **not** a test of the mesh.
+
+> **The load balancer will report the target as healthy anyway.** Measured on EKS: the NLB
+> created from `mdcore-aws-eks-values.yml` registered its target as `healthy` while every
+> request through it returned nothing. Its health check is `HealthCheckProtocol: TCP` with no
+> path — a connect-only check — and under STRICT the receiving proxy *accepts* the TCP
+> connection and only drops it when no mTLS handshake follows. The check therefore passes on a
+> connection that will never carry traffic.
+>
+> So monitoring shows green while Core is unreachable, and nothing logs an error. Do not treat
+> a healthy target group as evidence that Core is reachable under STRICT — test with a real
+> request, from outside the mesh, as the table above does.
+
+Two supported ways to expose Core under STRICT:
+
+1. **Through a mesh gateway** — `exposure.mode: gateway` with `gateway.className: istio`. The
+   gateway is itself a meshed workload, so gateway-to-Core is mTLS and external clients reach
+   the gateway normally. This is what the canary recipe does, and it is the recommended path.
+2. **A port-level exception**, if a LoadBalancer Service is genuinely required:
+
+   ```yaml
+   mesh:
+     extraObjects:
+       - apiVersion: security.istio.io/v1
+         kind: PeerAuthentication
+         metadata:
+           name: mdcore-rest-permissive
+         spec:
+           selector:
+             matchLabels:
+               app: md-core
+           mtls:
+             mode: STRICT
+           portLevelMtls:
+             8008:
+               mode: PERMISSIVE
+   ```
+
+   Understand the cost: traffic on that port is no longer required to be encrypted or
+   identified, and `AuthorizationPolicy` can no longer gate it.
+
+#### STRICT also breaks the OpenShift Route
+
+The OpenShift router pods run in `openshift-ingress`, outside the mesh, and forward plaintext
+HTTP to `md-core:8008` — so a Route is the third instance of the same failure, and on
+OpenShift it is the one that matters, because the Route is the only exposure path
+`mdcore-openshift.yml` offers.
+
+Measured on OpenShift Local (OKD 5.0, Kubernetes 1.36) with Istio 1.31 (Sail Operator) and
+`mdcore-openshift.yml` + `mdcore-istio-sidecar-values.yml`:
+
+| Route backend | External `curl https://<route-host>/readyz` | Route status |
+|---------------|---------------------------------------------|--------------|
+| `md-core:8008`, STRICT, no exception | **`502 Bad Gateway`** | `Admitted=True`, endpoint `ready=true` |
+| `md-core:8008`, STRICT + port-level PERMISSIVE on 8008 | `200` | `Admitted=True` |
+| in-namespace Istio gateway → `md-core:8008`, STRICT, no exception | `200` (`server: istio-envoy`) | `Admitted=True` |
+
+Unlike the load balancer case the client does get an answer — the router itself returns
+`502` — but the Route still **reports healthy**: it is admitted and its endpoint is ready, so
+nothing on the OpenShift side flags the outage.
+
+Both remedies work without changing `exposure.mode`, which `mdcore-openshift.yml` requires
+to stay `route`:
+
+1. **Point the Route at a mesh gateway (recommended — STRICT stays complete).** Run an Istio
+   ingress gateway in the release namespace and aim `core_route` at it instead of at md-core.
+   Router-to-gateway is plaintext at the mesh edge; gateway-to-Core is mTLS. Everything is
+   chart values:
+
+   ```yaml
+   core_route:
+     service: mdcore-mesh-gw
+     port: 8080
+   mesh:
+     extraObjects:
+       - apiVersion: v1
+         kind: Service
+         metadata: { name: mdcore-mesh-gw }
+         spec:
+           selector: { istio: mdcore-mesh-gw }
+           ports: [ { name: http, port: 8080, targetPort: 8080, appProtocol: http } ]
+       - apiVersion: apps/v1
+         kind: Deployment
+         metadata: { name: mdcore-mesh-gw }
+         spec:
+           selector: { matchLabels: { istio: mdcore-mesh-gw } }
+           template:
+             metadata:
+               annotations: { inject.istio.io/templates: gateway }
+               labels: { istio: mdcore-mesh-gw, sidecar.istio.io/inject: "true" }
+             spec:
+               containers:
+                 - name: istio-proxy
+                   image: auto            # filled in by Istio's gateway injection
+                   securityContext:
+                     runAsNonRoot: true
+                     allowPrivilegeEscalation: false
+                     capabilities: { drop: [ALL] }
+                     seccompProfile: { type: RuntimeDefault }
+       - apiVersion: networking.istio.io/v1
+         kind: Gateway
+         metadata: { name: mdcore-mesh-gw }
+         spec:
+           selector: { istio: mdcore-mesh-gw }
+           servers: [ { port: { number: 8080, name: http, protocol: HTTP }, hosts: ["*"] } ]
+       - apiVersion: networking.istio.io/v1
+         kind: VirtualService
+         metadata: { name: mdcore-mesh-gw }
+         spec:
+           hosts: ["*"]
+           gateways: [mdcore-mesh-gw]
+           http: [ { route: [ { destination: { host: md-core, port: { number: 8008 } } } ] } ]
+   ```
+
+   The gateway pod runs under `restricted-v2` like the rest of the release.
+
+2. **The port-level exception** from the list above, unchanged. It is simpler, and it carries
+   the cost described there.
+
+### OpenShift
+
+Validated with `mdcore-openshift.yml` on OpenShift Local (OKD 5.0, Kubernetes 1.36), with
+Istio 1.31 installed two ways — the **Sail Operator**, which is the upstream of OpenShift
+Service Mesh 3.x, and plain `istioctl install --set profile=openshift`. The OpenShift
+overrides and the mesh overrides compose without changes:
+
+| Mode | Result |
+|------|--------|
+| Sidecar, STRICT, native sidecars (Sail and `istioctl`) | all smoke-test checks pass; file scan returns a verdict |
+| Ambient, STRICT | all checks pass, after the two cluster prerequisites below |
+| Canary 90/10, through an Istio Gateway (not the Route — see below) | 300 requests, 270 / 30, no non-`200` |
+
+**`restricted-v2` is unchanged.** md-core, postgres-core and the gateway above all keep
+running under `restricted-v2` with the mesh on. Classic injection's `istio-init` container
+needs `NET_ADMIN`/`NET_RAW`, which `restricted-v2` denies, so on OpenShift the mesh must use
+the **istio-cni** plugin — OpenShift Service Mesh 3, the Sail Operator and the `openshift`
+istioctl profile all do. The pod then gets a lightweight `istio-validation` init container
+in place of `istio-init`, so the verification command above prints:
+
+```console
+# istio-validation
+# istio-proxy Always      <- native sidecar
+# check-db-ready
+```
+
+The privileges move to the mesh's own node agents — the istio-cni DaemonSet (and ztunnel in
+ambient mode) runs under the `privileged` SCC in its own namespace. That is the mesh
+installation, not this chart; nothing in the MD Core release is pushed off `restricted-v2`.
+
+**Injection** works with the standard namespace label (`istio-injection=enabled`) on OpenShift
+Service Mesh 3 / Sail. OpenShift Service Mesh 2.x (`ServiceMeshControlPlane`) was not tested;
+it expects a `sidecar.istio.io/inject: "true"` pod annotation, which `pod_annotations` renders
+on the pod template.
+
+**Ambient mode has two cluster-level prerequisites on OpenShift**, both outside the chart:
+
+- OVN-Kubernetes must use **local gateway mode**. In the default shared gateway mode the
+  kubelet's readiness probes bypass the host rule that exempts them from ztunnel, are dropped
+  under STRICT, and md-core never becomes Ready (`Readiness probe failed ... context deadline
+  exceeded`) even though `/readyz` answers `200` from inside the pod:
+
+  ```console
+  oc patch network.operator.openshift.io cluster --type=merge \
+    -p '{"spec":{"defaultNetwork":{"ovnKubernetesConfig":{"gatewayConfig":{"routingViaHost":true}}}}}'
+  ```
+
+- If ztunnel runs in its own namespace (the Sail Operator layout), istiod must be told to
+  trust it — `spec.values.pilot.trustedZtunnelNamespace: ztunnel` on the `Istio` resource.
+  Otherwise ztunnel cannot obtain workload certificates (`request impersonation authentication
+  failure` in the ztunnel log) and `check-db-ready` waits forever.
+
+Red Hat lists ambient mode as Technology Preview in OpenShift Service Mesh 3.2.
+
+**Canary is not available through a Route.** `templates/exposure/route.yaml` renders a single
+backend with `weight: 100` and no `alternateBackends`, so the weighted split in
+[Canary traffic splitting](#canary-traffic-splitting) cannot be expressed through the
+Route the recipe uses. OpenShift Routes support `alternateBackends` natively — this is a chart
+gap, not a platform limitation.
+
+Until that gap is closed, a canary on OpenShift has to go through an Istio Gateway, which
+departs from the shipped recipe. Measured on the same cluster: `mdcore-canary-values.yml` with
+an explicit hostname in `exposure.defaults.hostnames`, an OpenShift Route in front of the
+gateway Service, and `md-core-canary` built from `md-core` **including the
+`mdcore-openshift.yml` overrides** (security context, `/metadefendercore` volume, the custom
+`check-db-ready`) — 300 external requests split **270 / 30** with no non-`200` responses, and
+every pod, the gateway included, stayed on `restricted-v2`. Two details matter on OpenShift:
+
+- Without the OpenShift overrides on the canary component it does not start under
+  `restricted-v2`; copy the merged `md-core` block, not the chart default.
+- Where the cluster has no LoadBalancer implementation (OpenShift on bare metal, OpenShift
+  Local), the Gateway stays `PROGRAMMED=False` with its Service pending. Ask Istio for a
+  ClusterIP Service through the Gateway's own annotations — `exposure.gateway.annotations`,
+  not `exposure.gateway.infrastructure.annotations`, which Istio does not read for this — and
+  put a Route in front of it:
+
+  ```yaml
+  exposure:
+    gateway:
+      annotations:
+        networking.istio.io/service-type: ClusterIP
+  ```
+
+  ```console
+  oc create route edge mdcore-canary --service=core-gateway-istio --port=80 \
+    --hostname=<the hostname in exposure.defaults.hostnames>
+  ```
+
+The canary needs a second licence activation — a key with a single slot leaves
+`md-core-canary` unable to activate.
+
+### Ports and probes
+
+When `mesh.enabled` is true the chart derives `appProtocol` on every Service port — `http`
+for md-core, `https` when `core_components.md-core.tls.enabled` is set, `tcp` for the
+database — so Istio does not have to fall back to automatic protocol detection. Override
+per port when needed:
+
+```yaml
+core_components:
+  md-core:
+    ports:
+      - port: 8008
+        appProtocol: http
+        name: http-rest      # optional; defaults to the port number, as before
+```
+
+The database port is taken from `MDCORE_DB_PORT`; there is no separate mesh setting to
+keep in sync. This matters because only `postgres-core` carries an `is_db` flag — a
+component without one, such as the `cloud-sql-proxy` in
+`mdcore-gcloud-sqlproxy-values.yml`, is marked `tcp` purely because its port matches.
+Were the two to drift, that port would be advertised as `http`, Istio would apply HTTP
+handling to the PostgreSQL wire protocol, and it would surface at runtime as a database
+fault rather than a mesh fault. (`mesh.dbPort` is still honoured if an existing values
+file sets it, but it is no longer needed and no longer shipped in `values.yaml`.)
+
+The `httpGet` liveness and readiness probes on `/readyz` keep working under STRICT without
+any change: Istio rewrites HTTP probes through the proxy's own port by default.
+
+### Pod annotations
+
+`pod_annotations` applies to every mdcore pod; `core_components.<name>.pod_annotations`
+overrides it per component. Use it for any Istio per-pod setting, for example
+`proxy.istio.io/config`.
+
+### Below the version floor
+
+The chart **refuses to render** `mesh.enabled: true` in sidecar mode below Kubernetes
+1.33 rather than producing a Deployment that deadlocks at `Init:0/2`. `helm install`
+fails with a message naming the three ways out:
+
+| Way out | How |
+| --- | --- |
+| Raise the cluster | Kubernetes 1.33+ **with Istio 1.27+**, see [Supported versions](#supported-versions) |
+| Use the ambient dataplane | `mesh.mode: ambient` — no pod sidecar, so initContainer ordering never applies |
+| Keep sidecars below the floor | install Istio with `ENABLE_NATIVE_SIDECARS=true`, then set `mesh.nativeSidecars: true` |
+
+**The guard covers the Kubernetes half only.** Istio 1.26 or older on a 1.33+ cluster
+passes the guard and still deadlocks, because that injector leaves `ENABLE_NATIVE_SIDECARS`
+off. Check it before relying on the mesh for the database hop:
+
+```console
+kubectl -n <ns> get pod -l app=md-core \
+  -o jsonpath='{range .spec.initContainers[*]}{.name}{" "}{.restartPolicy}{"\n"}{end}'
+# istio-proxy Always      <- native sidecar; if istio-proxy is missing here, it is a
+#                            regular container and check-db-ready will hang
+```
+
+`mesh.nativeSidecars` is an acknowledgement, not a switch: the chart cannot see how Istio
+was installed, so setting it asserts that `istio-proxy` will be injected as a native
+sidecar. Setting it on a cluster where that is not true restores the deadlock. The guard
+is scoped to the mesh — with `mesh.enabled: false` the chart installs on any supported
+Kubernetes version as before.
+
+Taking the database hop out of the mesh is not recommended, and the chart does not surface
+it in `values.yaml`. Any such exception is pod-wide and permanent rather than limited to
+startup, so database credentials and scan metadata would travel in plaintext on the pod
+network for the life of the pod, no mesh telemetry would cover that hop, and
+`AuthorizationPolicy` could no longer gate the database port.
+
+Postgres native TLS is not an alternative: `postgres-core.tls.enabled` only mounts MD
+Core's own serving certificate, which the stock `postgres` image does not use.
+
+### Canary traffic splitting
+
+`exposure.routes[].backends` takes a weighted list, rendered into the Gateway API
+`HTTPRoute`. This is plain Gateway API, so it works under Istio, Envoy Gateway and Linkerd
+alike — no mesh-specific CRD is involved. See `mdcore-canary-values.yml`.
+
+```yaml
+exposure:
+  mode: gateway
+  gateway:
+    className: istio
+  routes:
+    - backends:
+        - { name: md-core,        port: 8008, weight: 90 }
+        - { name: md-core-canary, port: 8008, weight: 10 }
+```
+
+> **Canary is only valid between builds that share a database schema.**
+> MD Core runs schema migrations on startup and there is no staged or backward-compatible
+> migration mechanism, so a canary pod on a newer build migrates the shared database while
+> the traffic still on the old build runs against a schema it was never tested against.
+> Restrict canary to hotfixes, config-only changes and engine package updates. For a
+> version upgrade with a migration, use the in-place upgrade procedure in
+> [Database upgrade in an initContainer](#database-upgrade-in-an-initcontainer) instead.
+
+The canary workload is a second entry in `core_components`, not a second Helm release.
+`mdcore-env` and the `mdcore-*` secrets are fixed-named singletons, so installing the
+chart twice into one namespace fails on ownership before anything is created. Copy
+`core_components.md-core` from `values.yaml`, change `name` and `image`, and add it under
+`core_components.md-core-canary`; it shares the release's config, secrets and database and
+gets its own Deployment and Service for the route to split on.
+
+Gateway API weights are **relative, not percentages** — each backend gets
+`weight / sum(weights)` of the traffic. Setting the canary to `100` while stable is still
+`90` sends about 53% to the canary, not all of it. Set both ends of the split:
+
+| Action | `md-core` | `md-core-canary` |
+|---|---|---|
+| Roll back | `90` (unchanged) | `0` |
+| Promote | `0` | `100` |
+
+After promoting, retire the canary component and move its image onto `md-core`, so the
+route goes back to a single backend.
+
+### Linkerd
+
+The `mesh` block's annotations and labels are generic, so Linkerd can be driven through
+`mesh.podLabels` and `pod_annotations`. Differences worth knowing:
+
+- Linkerd's mTLS is automatic between meshed pods; there is no `PeerAuthentication`
+  equivalent, so `mesh.mtls` is Istio-only. Leave `mtls.create` false under Linkerd.
+- Linkerd's default opaque-ports list already includes 5432, so the database hop is handled
+  as opaque TCP and still gets mTLS.
+- `linkerd-proxy` is a regular container, so the same initContainer ordering problem
+  applies; recent Linkerd versions support native sidecars and resolve it the same way.
+- The canary split above works unchanged, because it is Gateway API rather than Istio CRDs.
+
+## GitOps (ArgoCD / Flux)
+
+The chart can be deployed with a pull-based GitOps tool. Examples are in [`gitops/`](gitops/): `mdcore-argocd-application.yaml` (ArgoCD `Application`) and `mdcore-flux-helmrelease.yaml` (Flux `GitRepository` + `HelmRelease`). ArgoCD pulls the chart from the GitHub Helm repository; Flux takes it from the release tag of the Git repository, because Flux rejects the chart name `metadefender_core` (underscore) used in the Helm repository. **An upgrade is a change of the chart version in Git** (`targetRevision` for ArgoCD, the `GitRepository` tag for Flux).
+
+The chart's secret handling is unchanged: the admin password, database passwords and API key are generated with `randAlphaNum` the first time, and kept on later upgrades by looking up the existing Secret (`lookup`). That is why the two tools need different treatment:
+
+- **Flux** runs real Helm, so `lookup` works and nothing special is needed. To pin the license key or passwords, put them in a Secret managed outside Git in plain text (SOPS, Sealed Secrets, External Secrets) and load it with `valuesFrom`, as in the example.
+- **ArgoCD** renders with `helm template`, where `lookup` returns nothing, so each render contains new random Secret values. The example therefore uses `ignoreDifferences` on the chart's Secrets (`mdcore-cred`, `mdcore-postgres-cred`, `mdcore-db-private-cred`, `mdcore-api-key`, and `mdcore-stack-configs`, which holds the same credentials when `IGNITION_JSON: true`) together with `RespectIgnoreDifferences=true`: these generated Secrets are created on the first sync and never overwritten after that, so the database password and API key stay stable. The license Secret (`mdcore-license-key`) is deliberately **not** ignored, so the license key can be corrected or rotated through values. Alternatively set `mdcore_password`, `db_password`, `mdcore_db_private_password`, `mdcore_api_key` and `mdcore_license_key` explicitly through a values file kept outside Git in plain text (for example with the helm-secrets or Argo CD Vault Plugin).
+
+> **`mdcore-stack-configs` is not only credentials.** With `IGNITION_JSON: true` that Secret is a single blob that also carries settings: `global/dbmode`, `dbserver/type`, `dbserver/host`, `dbserver/port` and the `config/import` entries. ArgoCD cannot ignore part of a blob, so ignoring the Secret freezes those settings at their first-sync values — a later change to `MDCORE_DB_HOST` or to the import file reaches the `mdcore-env` ConfigMap but never this Secret. Two ways out, both in the example file: keep the ignore entry and, when such a setting really changes, delete the Secret and sync (the credentials are then regenerated, so the pods restart); or **pin the credentials** (`db_password`, `mdcore_password`, `mdcore_db_private_password`, `mdcore_api_key`) from a values file kept outside Git, which makes the render deterministic — then drop the `mdcore-stack-configs` entry and the settings reconcile on every sync.
+
+Pin the chart version to **5.25.0 or later** in the examples. Earlier charts do not annotate the pods with the configuration and license checksums, so a GitOps change to a value or to the license key updates the ConfigMap or Secret and leaves the running pods on the old one until something else restarts them.
+
+**Upgrading through Git.** Change the chart version (`targetRevision` for ArgoCD, the `GitRepository` `ref.tag` for Flux) and, in the same commit, set `env.UPGRADE_DB: "true"` and `env.MDCORE_UPGRADE_FROM_DB_NAME` (the name of the database being migrated from, `metadefender_core` for a first installation). The migration then runs in the `upgrade-db` initContainer (see *Database upgrade in an initContainer*). Changing only the version makes the in-container migration outlast the liveness probe, and the pod restarts in a loop. In shared database mode the upgrade is not zero-downtime.
+
+Set the license key at the first sync (a Secret value or `mdcore_license_key`); no manual `kubectl`, UI or API step is needed after that. See `mdcore_license_key` and the other credentials in the Configuration table below.
 
 ## PodDisruptionBudget
 

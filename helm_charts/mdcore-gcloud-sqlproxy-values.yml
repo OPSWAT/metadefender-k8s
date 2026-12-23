@@ -60,7 +60,11 @@ core_components:
     service_type: ClusterIP
     image: gcr.io/cloudsql-docker/gce-proxy:latest
     ports:
+        ## Declared explicitly so the Service never advertises this hop as HTTP.
+        ## The proxy carries the PostgreSQL wire protocol, and a mesh that reads
+        ## appProtocol (Istio) would otherwise apply HTTP handling to it.
       - port: 5432
+        appProtocol: tcp
     tls:
       enabled: false
     command:

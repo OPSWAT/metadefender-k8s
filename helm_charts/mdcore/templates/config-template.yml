@@ -1,3 +1,29 @@
+{{- /*
+Validation for the two SSL passthrough values. Both are consumed by the container
+entrypoint when it activates HTTPS, and that code path fails NON-FATALLY: a malformed
+value makes the PUT to /admin/config/ssl fail, the entrypoint prints a warning, and the
+pod still goes Ready - with the TLS hardening silently not applied. Catching it at
+render time turns a silent misconfiguration into an install-time error.
+*/ -}}
+{{- $sslEnv := default dict .Values.env }}
+{{- with $sslEnv.MDCORE_SSL_PROTOCOLS }}
+{{- /*
+Validate what the entrypoint validates. It removes every space and then splits on commas,
+so "TLSv1.2, TLSv1.3" is a valid two-token list and must be accepted. Only a genuinely
+space-separated list (the nginx idiom, "TLSv1.2 TLSv1.3") collapses into one token, and it
+is then caught below by the token check rather than by a blanket rejection of spaces.
+*/ -}}
+{{- range (splitList "," (. | replace " " "")) }}
+{{- if not (regexMatch "^TLSv1\\.[0-3]$" .) }}
+{{- fail (printf "env.MDCORE_SSL_PROTOCOLS contains %q, which is not a TLS protocol name. Use a comma-separated list of TLSv1.0, TLSv1.1, TLSv1.2 or TLSv1.3 - spaces around the commas are fine, but a space-separated list is not, because the entrypoint strips every space before splitting. Note that hybrid post-quantum key exchange (X25519MLKEM768) is TLS 1.3 only, so TLSv1.3 must be in the list for it to be negotiated." .) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- with $sslEnv.MDCORE_SSL_ADVANCED_CONFIGS }}
+{{- if or (contains "\"" .) (contains "\\" .) (contains "\n" .) }}
+{{- fail "env.MDCORE_SSL_ADVANCED_CONFIGS contains a double quote, a backslash or a newline. The container entrypoint interpolates this value directly into a jq filter, so those characters break the filter and HTTPS activation fails with only a warning - the pod stays Ready with the setting NOT applied. Keep the value on a single line with no quotes or backslashes, e.g. ssl_conf_command Groups X25519MLKEM768/X25519:P-256:P-384:P-521;" }}
+{{- end }}
+{{- end }}
 
 ---
 kind: ConfigMap

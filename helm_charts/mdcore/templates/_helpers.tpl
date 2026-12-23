@@ -102,6 +102,96 @@ Returns a dict: name, mountPath, auto (chart renders emptyDir when true), subPat
 {{- end -}}
 
 {{/*
+The database port, in one place.
+
+It follows MDCORE_DB_PORT, which is the port md-core actually connects to, so there is
+nothing to keep in sync. mesh.dbPort is still honoured when an existing values file sets
+it, and a single Service port can always override the result with its own appProtocol.
+*/}}
+{{- define "mdcore.dbPort" -}}
+{{- $mesh := default dict .Values.mesh -}}
+{{- $mesh.dbPort | default .Values.MDCORE_DB_PORT | default 5432 -}}
+{{- end -}}
+
+{{/*
+Resolve the Service port appProtocol for one component port.
+An explicit port.appProtocol always wins. When mesh.enabled is true and the port
+does not set one, derive it: tcp for database components, https when the
+component terminates TLS itself, http otherwise. Returns an empty string when
+the mesh is off and no explicit value is set, so the field is omitted entirely.
+*/}}
+{{- define "mdcore.portAppProtocol" -}}
+{{- $root := .root -}}
+{{- $component := .component -}}
+{{- $port := .port -}}
+{{- $mesh := default dict $root.Values.mesh -}}
+{{- if $port.appProtocol -}}
+{{- $port.appProtocol -}}
+{{- else if $mesh.enabled -}}
+{{- $tls := default dict $component.tls -}}
+{{- $dbPort := include "mdcore.dbPort" $root -}}
+{{- /* is_db is not the only way a PostgreSQL port reaches a Service. The shipped
+     cloud-sql-proxy component (mdcore-gcloud-sqlproxy-values.yml) exposes 5432
+     with no is_db flag, and advertising that as http makes Istio apply HTTP
+     handling to database traffic. Treat the configured database port as tcp
+     whatever component carries it. */}}
+{{- if $component.is_db -}}tcp
+{{- else if eq ($port.port | int) ($dbPort | int) -}}tcp
+{{- else if $tls.enabled -}}https
+{{- else -}}http
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Pod annotations contributed by the mesh configuration.
+Only the degraded mode contributes today: mesh.excludeDbFromMesh stops non-database
+pods routing their database traffic through the sidecar. That leaves the database
+hop unencrypted and needs the matching PeerAuthentication exception rendered by
+mesh-template.yml - read the README before enabling it.
+*/}}
+{{- define "mdcore.meshPodAnnotations" -}}
+{{- $root := .root -}}
+{{- $component := .component -}}
+{{- $mesh := default dict $root.Values.mesh -}}
+{{- if and $mesh.enabled $mesh.excludeDbFromMesh (not $component.is_db) }}
+traffic.sidecar.istio.io/excludeOutboundPorts: {{ include "mdcore.dbPort" $root | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Merged pod annotations: mesh-derived, then chart-wide pod_annotations, then
+per-component pod_annotations, most specific winning. Merging into a fresh dict
+stops sprig's merge mutating .Values between range iterations.
+*/}}
+{{- define "mdcore.podAnnotations" -}}
+{{- $root := .root -}}
+{{- $component := .component -}}
+{{- $meshAnn := include "mdcore.meshPodAnnotations" (dict "root" $root "component" $component) | fromYaml -}}
+{{- $merged := merge (dict) (default dict $component.pod_annotations) (default dict $root.Values.pod_annotations) (default dict $meshAnn) -}}
+{{- range $k, $v := $merged }}
+{{ $k }}: {{ $v | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
+Mesh-contributed pod labels, for example sidecar.istio.io/inject or the ambient
+dataplane label. Per-component mesh_pod_labels override the chart-wide ones.
+*/}}
+{{- define "mdcore.meshPodLabels" -}}
+{{- $root := .root -}}
+{{- $component := .component -}}
+{{- $mesh := default dict $root.Values.mesh -}}
+{{- $merged := dict -}}
+{{- if $mesh.enabled -}}
+{{- $merged = merge (dict) (default dict $component.mesh_pod_labels) (default dict $mesh.podLabels) -}}
+{{- end -}}
+{{- range $k, $v := $merged }}
+{{ $k }}: {{ $v | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
 Pod template shared by the Deployment and the StatefulSet of a core component.
 Called with (dict "root" $ "component" $component "vct" <bool>); vct=true means the persistentDir
 is backed by a StatefulSet volumeClaimTemplate instead of a shared volume.
@@ -112,11 +202,42 @@ is backed by a StatefulSet volumeClaimTemplate instead of a shared volume.
 {{- $vct := .vct }}
   template:
     metadata:
+      {{- /*
+      Roll the md-core pods when a value they read at startup changes. Without these, a values change that only
+      touches a ConfigMap or Secret leaves the pod template as it was, so helm upgrade (and Flux / ArgoCD)
+      updates the object but not the running pods.
+      Hashed: the rendered ConfigMaps (from values only, so the same on every render) and the license key
+      value. Not hashed: the generated credentials; ArgoCD renders them at random on every sync, which would
+      roll the pods each time, and they only seed the first start anyway.
+      The database pods (is_db) get no checksum: they do not use these settings, and rolling postgres-core with
+      its RollingUpdate strategy would start a second PostgreSQL on the same ReadWriteOnce volume.
+      */}}
+      {{- $checksums := "" }}
+      {{- if not $component.is_db }}
+      {{- $checksums = printf "checksum/config: %s" (include (print $root.Template.BasePath "/config-template.yml") $root | sha256sum | quote) }}
+      {{- if contains "mdcore-license-key" (toYaml $component.env) }}
+      {{- $checksums = printf "%s\nchecksum/license-key: %s" $checksums (default "" $root.Values.mdcore_license_key | sha256sum | quote) }}
+      {{- end }}
+      {{- end }}
+      {{- $podAnnotations := include "mdcore.podAnnotations" (dict "root" $root "component" $component) | trim }}
+      {{- if or $checksums $podAnnotations }}
+      annotations:
+        {{- with $checksums }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        {{- with $podAnnotations }}
+        {{- . | nindent 8 }}
+        {{- end }}
+      {{- end }}
       labels:
         app: {{ $component.name | quote }}
         product: mdcore
         {{- if $component.extra_labels }}
           {{- toYaml $component.extra_labels | nindent 8 }}
+        {{- end }}
+        {{- $meshPodLabels := include "mdcore.meshPodLabels" (dict "root" $root "component" $component) | trim }}
+        {{- if $meshPodLabels }}
+        {{- $meshPodLabels | nindent 8 }}
         {{- end }}
     spec:
       {{- $upgradeDbInit := include "mdss.upgradeDbInitContainerEnabled" (dict "root" $root "component" $component) | trim }}
@@ -226,10 +347,22 @@ is backed by a StatefulSet volumeClaimTemplate instead of a shared volume.
           {{- if $component.sidecars }}
             {{- toYaml $component.sidecars | nindent 8 }}
           {{- end }}
-      {{- if or $component.initContainers (eq $upgradeDbInit "true") }}
+      {{- /* With the built-in database (MDCORE_DB_TYPE: local) PostgreSQL starts inside the md-core
+             container itself, so a check-db-ready initContainer would wait forever: leave it out. */}}
+      {{- $initContainers := $component.initContainers | default list }}
+      {{- if eq ($root.Values.MDCORE_DB_TYPE | toString) "local" }}
+      {{- $kept := list }}
+      {{- range $initContainers }}
+      {{- if ne (.name | toString) "check-db-ready" }}
+      {{- $kept = append $kept . }}
+      {{- end }}
+      {{- end }}
+      {{- $initContainers = $kept }}
+      {{- end }}
+      {{- if or $initContainers (eq $upgradeDbInit "true") }}
       initContainers:
-        {{- if $component.initContainers }}
-        {{- toYaml $component.initContainers | nindent 8 }}
+        {{- if $initContainers }}
+        {{- toYaml $initContainers | nindent 8 }}
         {{- end }}
         {{- if eq $upgradeDbInit "true" }}
         - name: upgrade-db

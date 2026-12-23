@@ -1,0 +1,54 @@
+# Flux GitRepository + HelmRelease for MetaDefender Core.
+# The chart is taken from the release tag of the OPSWAT repository. (The Helm repository can't be used with Flux: it
+# rejects the chart name `metadefender_core` because of the underscore.)
+# Flux's helm-controller runs real Helm, so the chart's Secret handling (`lookup`) works unchanged: credentials are
+# generated once and reused on upgrades. Secret values can also be pinned from a Kubernetes Secret with valuesFrom.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: metadefender-k8s
+  namespace: flux-system
+spec:
+  interval: 10m
+  url: https://github.com/OPSWAT/metadefender-k8s
+  ref:
+    tag: metadefender_core-5.25.0     # upgrade by changing this tag in Git (5.25.0 adds the configuration and
+                                      # license checksums that restart the pods when those change)
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: mdcore
+  namespace: flux-system              # the HelmRelease lives where Flux runs; Core is installed in targetNamespace
+spec:
+  interval: 10m
+  releaseName: mdcore
+  targetNamespace: mdcore
+  storageNamespace: mdcore
+  chart:
+    spec:
+      chart: ./helm_charts/mdcore
+      sourceRef:
+        kind: GitRepository
+        name: metadefender-k8s
+        namespace: flux-system
+  install:
+    createNamespace: true
+  values:
+    core_components:
+      md-core:
+        replicas: 1
+    # Upgrading (shared database mode): change the GitRepository tag AND set these in the same Git commit
+    # (see mdcore-README.md):
+    # env:
+    #   UPGRADE_DB: "true"
+    #   MDCORE_UPGRADE_FROM_DB_NAME: metadefender_core
+  # License key and passwords come from a Secret that is NOT stored in plain text in Git (SOPS / Sealed Secrets /
+  # External Secrets). The Secret must exist in the HelmRelease namespace (flux-system) before the first
+  # reconcile. Example Secret `mdcore-secret-values`, key `values.yaml`:
+  #   mdcore_license_key: <LICENSE_KEY>
+  #   mdcore_password: <ADMIN_PASSWORD>
+  valuesFrom:
+    - kind: Secret
+      name: mdcore-secret-values
+      valuesKey: values.yaml

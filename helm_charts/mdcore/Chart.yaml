@@ -4,6 +4,14 @@ description: |
   This is a Helm chart for deploying MetaDefender Core (https://www.opswat.com/products/metadefender/core) in a Kubernetes cluster. 
 
   Release Notes
+  - Default MD Core image bumped to 5.25.0
+  - Service mesh support (off by default; with mesh.enabled false the chart renders exactly as before): the new `mesh` block renders an Istio PeerAuthentication (mesh.mtls.mode STRICT, PERMISSIVE or DISABLE), Service ports gain `appProtocol`, and pods gain `pod_annotations` and mesh labels. Sidecar mode requires Kubernetes 1.33+ and Istio 1.27+ and the chart refuses to render it on Kubernetes below 1.33; on 1.29-1.32 use mesh.mode=ambient, or install Istio with ENABLE_NATIVE_SIDECARS=true and set mesh.nativeSidecars=true. STRICT mTLS blocks plain LoadBalancer and NodePort access to md-core; expose it through a mesh gateway instead
+  - Canary traffic splitting: Gateway API HTTPRoute rules accept weighted `backends` (example: mdcore-canary-values.yml)
+  - New values recipes mdcore-istio-sidecar-values.yml and mdcore-istio-ambient-values.yml, mesh notes in the GKE Cloud SQL proxy recipes, and example_scripts/mesh_smoke_test.sh to check mesh enrollment, mTLS enforcement and a scan through the mesh
+  - env.MDCORE_SSL_PROTOCOLS and env.MDCORE_SSL_ADVANCED_CONFIGS are validated at render time. A malformed value used to fail silently at HTTPS activation, leaving the pod Ready without the TLS settings applied
+  - md-core pods now roll when their configuration changes: checksum annotations over the rendered ConfigMaps and the license key make helm upgrade, ArgoCD and Flux restart md-core after a values change. The database pods are not rolled
+  - GitOps examples: gitops/mdcore-argocd-application.yaml and gitops/mdcore-flux-helmrelease.yaml, with a GitOps section in mdcore-README.md (generated Secrets, upgrades, license key rotation)
+  - mdcore-dr-values.yml: built-in database per md-core pod (MDCORE_DB_MODE 1) with all instance state on one PVC per replica, ready for Velero backup/restore. With MDCORE_DB_TYPE local the check-db-ready initContainer is left out
   - Default MD Core image bumped to 5.24.2
   - exposure.defaults.tls.mode=Passthrough is now rejected by the chart instead of rendering a Gateway the API server refuses at admission; use Terminate or providerManaged
   - exposure.defaults.tls.mode=providerManaged now renders a valid listener via the new exposure.defaults.tls.options map, which is required for that mode (GKE certificate maps, ACM)
@@ -56,5 +64,6 @@ long_description: |
   
 type: application
 
-version: 5.24.2
-appVersion: 5.24.2
+# version   = chart version; appVersion = the MD Core release this chart deploys.
+version: 5.25.0
+appVersion: 5.25.0

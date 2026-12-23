@@ -19,10 +19,14 @@ spec:
   {{- toYaml $component.serviceSpec | nindent 2 }}
 {{- else }}
   ports:
-  {{- range $component.ports }}
-    - name: {{ .port | quote }}
-      port: {{ .port }}
-      targetPort: {{ .port }}
+  {{- range $port := $component.ports }}
+    - name: {{ default ($port.port | toString) $port.name | quote }}
+      port: {{ $port.port }}
+      targetPort: {{ $port.port }}
+      {{- $appProtocol := include "mdcore.portAppProtocol" (dict "root" $ "component" $component "port" $port) | trim }}
+      {{- if $appProtocol }}
+      appProtocol: {{ $appProtocol }}
+      {{- end }}
   {{- end }}
   {{- if eq (print $component.service_type) "Headless" }}
   clusterIP: None

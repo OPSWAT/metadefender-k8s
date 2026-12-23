@@ -1,0 +1,67 @@
+## Canary traffic split for MD Core, 90% stable / 10% canary, through a
+## Gateway API HTTPRoute.
+##
+## !! READ THIS FIRST - canary is only valid between builds that share a DB schema !!
+##
+## MD Core runs schema migrations on startup and the chart ships dedicated upgrade
+## tooling for them (UPGRADE_DB / MDCORE_RUN_MODE=upgrade-only - see the "Database
+## upgrade in an initContainer" section of mdcore-README.md). There is no staged or
+## backward-compatible migration mechanism, so when a canary pod on a newer build
+## migrates the shared database, the traffic still on the old build runs against a
+## schema it was never tested against. That is not a canary, it is an uncontrolled
+## partial upgrade.
+##
+## Use this ONLY for builds with an identical database schema: hotfixes, config-only
+## changes, engine package updates. For a version upgrade with a migration, use the
+## normal in-place upgrade procedure in mdcore-README.md instead.
+##
+## Weights are plain Gateway API, so this works under Istio, Envoy Gateway and
+## Linkerd alike - no mesh-specific CRD is involved.
+##
+## Deploy the canary as a SECOND COMPONENT OF THE SAME RELEASE, not as a second
+## Helm release. The chart's `mdcore-env` ConfigMap and its `mdcore-*` secrets are
+## fixed-named singletons, so a second release in the same namespace is rejected by
+## Helm before anything is created:
+##
+##   Error: ConfigMap "mdcore-env" in namespace "<ns>" exists and cannot be imported
+##   into the current release: invalid ownership metadata
+##
+## Instead add a `md-core-canary` entry to `core_components`, copied from `md-core`
+## with the name and image changed. It shares the release's ConfigMap, secrets and
+## database, and gets its own Deployment and Service for the HTTPRoute to split on:
+##
+##   core_components:
+##     md-core-canary:
+##       <everything from core_components.md-core in values.yaml>
+##       name: md-core-canary
+##       image: opswat/metadefendercore-debian:<same-schema-tag>
+##
+##   helm upgrade mdcore ./mdcore -f mdcore-canary-component.yml -f mdcore-canary-values.yml
+##
+## Gateway API weights are RELATIVE, not percentages: each backend receives
+## weight / sum(weights). Setting the canary to 100 while stable is still 90 sends
+## about 53% of traffic to the canary, not all of it - so always set BOTH ends:
+##
+##   roll back: md-core 90 (unchanged), md-core-canary 0
+##   promote:   md-core 0,              md-core-canary 100
+##
+## After promoting, retire the canary component and move its image onto md-core.
+
+exposure:
+  mode: gateway
+  gateway:
+    mode: dedicated
+    className: istio              # or `eg` for Envoy Gateway
+  ## values.yaml ships an Envoy Gateway ClientTrafficPolicy in extraPolicies by default.
+  ## Its CRD (gateway.envoyproxy.io) does not exist on an Istio gateway, so applying it
+  ## there fails with "no matches for kind ClientTrafficPolicy". Clear it for Istio; drop
+  ## this override (and keep the default) when className is `eg`.
+  extraPolicies: []
+  routes:
+    - backends:
+        - name: md-core           # stable
+          port: 8008
+          weight: 90
+        - name: md-core-canary    # canary
+          port: 8008
+          weight: 10

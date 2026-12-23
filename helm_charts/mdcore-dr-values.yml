@@ -1,0 +1,74 @@
+## MD Core ready for backup/restore and failover with Velero.
+##
+## Each md-core pod runs its own built-in PostgreSQL (MDCORE_DB_MODE "1", MDCORE_DB_TYPE local) and keeps
+## ALL of its state in one PVC mounted at /opt/ometascan/core_data:
+##   - var/lib/ometascan/pg_data      the database: configuration, scan history, users, ...
+##   - var/lib/ometascan/quarantine, sanitized, dlp, filestore
+##   - var/lib/ometascan/engines      engines and definitions (no new download after a restore)
+##   - ometascan_postgres.cat/.dat    the encrypted credentials of the built-in database
+## So one volume snapshot holds a whole Core instance, with its database and files at the same point in time.
+## No in-cluster postgres-core is deployed.
+##
+## Restoring into another cluster or region with Velero additionally needs:
+##  - the volume data in the backup storage location, not only in a CSI snapshot that stays on the source
+##    storage backend: enable snapshot data movement (snapshotMoveData / --snapshot-move-data with the Velero
+##    node agent), or use a snapshot backend the destination can read;
+##  - a destination cluster with a compatible StorageClass (map it with Velero's change-storage-class config
+##    if the name differs) and the same Velero object storage, replicated to the destination region;
+##  - a restore procedure validated in a drill before you rely on it.
+##
+## Minimum change: set mdcore_license_key below (or pass --set mdcore_license_key=<KEY>):
+##
+##   helm upgrade --install mdcore ./helm_charts/mdcore -f helm_charts/mdcore-dr-values.yml \
+##     --set mdcore_license_key=<KEY>
+##
+## Notes:
+##  - Every replica is an independent MD Core with its own database, history and license activation
+##    (md-core-0, md-core-1, ...). Configuration is not shared between replicas: apply it to each one, for
+##    example with the configuration import (MDCORE_CONFIG_IMPORT_FILE).
+##  - Scaling down keeps the PVC of the removed replica (and its history); scaling up again reuses it.
+##  - The volume must be a PVC from a StorageClass with a CSI driver: hostPath volumes cannot be backed up by Velero.
+##  - A running Deployment cannot switch to a StatefulSet in place: install into a new namespace or reinstall.
+##    Switching an existing install from an external database to the built-in one does not move its data.
+
+mdcore_license_key: <SET_LICENSE_KEY_HERE>   # A valid license key, **this value is mandatory**
+
+# Built-in database inside the md-core container. With MDCORE_DB_TYPE local the chart leaves out the
+# check-db-ready initContainer (it would wait for a database that only starts with MD Core).
+MDCORE_DB_MODE: "1"
+MDCORE_DB_TYPE: local
+MDCORE_DB_HOST: localhost
+deploy_with_core_db: false            # no postgres-core Deployment/Service
+
+# Keep sanitized, DLP-processed and quarantined files in MD Core's default location under
+# /opt/ometascan/core_data, on the same volume as the database.
+STORAGE_PATH: ""
+
+statefulset:
+  enabled: true
+  podManagementPolicy: Parallel
+  volumeClaimTemplate:
+    enabled: true                     # one PVC per replica: md-core-md-core-0, md-core-md-core-1, ...
+    size: 50Gi                        # database + engines (several GB) + quarantined/sanitized files
+    storageClassName: ""              # empty = cluster default StorageClass; must be backed by a CSI driver
+    accessModes:
+      - ReadWriteOnce
+
+core_components:
+  md-core:
+    replicas: 1
+    persistentDir: /opt/ometascan/core_data
+    customPodDefinitions:
+      securityContext:
+        fsGroup: 1000                 # MD Core runs as uid/gid 1000 and must be able to write the fresh PVC
+    # First boot on an empty volume downloads every engine, and a restored volume first recovers its database,
+    # both of which can take far longer than the default liveness budget (90s delay + 3 x 10s). Liveness and
+    # readiness probes only start once this probe succeeds. Budget: 90 x 10s = 15 min; raise failureThreshold
+    # if a measured first boot or restore takes longer.
+    startupProbe:
+      httpGet:
+        path: /readyz
+        port: 8008
+      periodSeconds: 10
+      timeoutSeconds: 10
+      failureThreshold: 90

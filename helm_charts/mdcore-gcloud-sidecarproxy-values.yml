@@ -55,6 +55,20 @@ core_components:
     name: md-core
     service_type: LoadBalancer
     replicas: 1
+    ## Removing check-db-ready leaves NOTHING ordering md-core behind the proxy.
+    ## Regular containers start together and Kubernetes does not wait for one to be
+    ## ready before starting the next, so md-core can reach 127.0.0.1:5432 before
+    ## cloud-sql-proxy is listening. Measured with a proxy that took 25s to listen:
+    ## md-core failed all three connection attempts and exited.
+    ##
+    ## MD Core retries its database connection at startup, so this is usually
+    ## self-correcting - but on a slow proxy start it shows up as a crash-looping
+    ## md-core that looks like a database fault. If you hit that, make the proxy a
+    ## NATIVE sidecar instead (Kubernetes >= 1.29): move it to initContainers with
+    ## restartPolicy: Always, which starts it before md-core and keeps it running.
+    ##
+    ## Note the proxy listens on loopback, which Istio does NOT capture - so this
+    ## database hop is outside the mesh whatever mesh.enabled is set to.
     initContainers: null
     sidecars:
       - name: cloud-sql-proxy

@@ -52,11 +52,24 @@ spec:
       {{- toYaml .filters | nindent 6 }}
     {{- end }}
     backendRefs:
+    {{- if .backends }}
+    {{- range .backends }}
+    - group: ""
+      kind: Service
+      name: {{ .name }}
+      port: {{ .port }}
+      {{- /* Sprig's `default` treats 0 as empty, which would turn an explicit
+           weight: 0 (the documented rollback) back into 1. Only default when
+           the key is genuinely absent. */}}
+      weight: {{ if hasKey . "weight" }}{{ .weight }}{{ else }}1{{ end }}
+    {{- end }}
+    {{- else }}
     - group: ""
       kind: Service
       name: {{ dig "backend" "name" $backendName . }}
       port: {{ dig "backend" "port" $backendPort . }}
       weight: 1
+    {{- end }}
     {{- end }}
   {{- else }}
   - matches:

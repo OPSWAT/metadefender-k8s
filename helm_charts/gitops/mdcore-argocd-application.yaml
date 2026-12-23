@@ -1,0 +1,75 @@
+# ArgoCD Application for MetaDefender Core (chart from the OPSWAT Helm repository).
+# The chart generates its credentials with randAlphaNum and keeps them across upgrades with Helm's `lookup`,
+# which ArgoCD does not have (it renders with `helm template`). Without the ignoreDifferences block below, every
+# sync would try to replace the Secrets with new random values. See "GitOps" in mdcore-README.md.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: metadefender-core
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://opswat.github.io/metadefender-k8s/
+    chart: metadefender_core
+    targetRevision: 5.25.0            # to upgrade, change this AND set the upgrade values below in the same commit
+                                      # 5.25.0 is the first chart that annotates the pods with a configuration and a
+                                      # license checksum, so a values or license change actually restarts them.
+    helm:
+      releaseName: mdcore
+      # The license key is NOT ignored: it comes from values, so it can be corrected or rotated through Git/values.
+      # Supply it without committing it in plain text (helm-secrets / Argo CD Vault Plugin / values file kept outside
+      # Git). For a quick start it can be passed as a parameter (the Application then holds the key, so keep it private):
+      # parameters:
+      #   - name: mdcore_license_key
+      #     value: <LICENSE_KEY>
+      valuesObject:                   # non-secret values only; keep license/passwords out of Git (see README)
+        core_components:
+          md-core:
+            replicas: 1
+        # Upgrading (shared database mode): change targetRevision AND set the two values below in the same Git commit.
+        # UPGRADE_DB runs the schema/data migration in an initContainer. Without it the migration runs inside the md-core
+        # container, takes longer than the liveness probe allows and the pod is restarted in a loop (app stays Degraded).
+        # env:
+        #   UPGRADE_DB: "true"
+        #   MDCORE_UPGRADE_FROM_DB_NAME: metadefender_core   # name of the database being migrated from
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mdcore
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      - RespectIgnoreDifferences=true # do not patch the ignored fields below on later syncs
+  # The generated credentials are created on the first sync and then left alone, so the database password and API
+  # key stay stable.
+  ignoreDifferences:
+    - kind: Secret
+      name: mdcore-cred
+      jsonPointers: [/data]
+    - kind: Secret
+      name: mdcore-postgres-cred
+      jsonPointers: [/data]
+    - kind: Secret
+      name: mdcore-db-private-cred
+      jsonPointers: [/data]
+    - kind: Secret
+      name: mdcore-api-key
+      jsonPointers: [/data]
+    # Only rendered with IGNITION_JSON: true, and it is the one entry with a real cost. The Secret holds a single
+    # IGNITION_JSON blob that mixes the generated credentials with mutable settings (dbserver/host, dbserver/port,
+    # global/dbmode, config/import...), and ArgoCD cannot ignore part of a blob. Pick one of the two:
+    #
+    #   a) Generated credentials (the default, as written below): keep this entry, or a restarted md-core would read
+    #      credentials that no longer match the Secrets above. The cost is that a later change to MDCORE_DB_HOST,
+    #      MDCORE_DB_PORT or the config/import values never reaches this Secret - the first sync wins for good. To
+    #      apply such a change, delete the Secret (`kubectl delete secret mdcore-stack-configs`) and sync, which
+    #      rewrites the credentials too, so expect a pod restart.
+    #   b) Pinned credentials: set db_password, mdcore_password, mdcore_db_private_password and mdcore_api_key from a
+    #      values file kept outside Git (helm-secrets, Argo CD Vault Plugin). The render is then deterministic, so
+    #      DELETE this entry and the settings in IGNITION_JSON reconcile on every sync like any other value.
+    - kind: Secret
+      name: mdcore-stack-configs
+      jsonPointers: [/data, /stringData]

@@ -1,0 +1,53 @@
+## MD Core under an Istio service mesh in SIDECAR mode, with mTLS STRICT.
+## (East-west mTLS. For MD Core *behind* an Istio ingress Gateway, see
+##  mdcore-gateway-istio-values.yml - the two are independent and combine.)
+##
+##   helm install my_mdcore ./mdcore -f mdcore-istio-sidecar-values.yml
+##
+## REQUIREMENTS - read these before using this file.
+##
+## Kubernetes >= 1.33 (SidecarContainers is GA, so a stock Istio install is enough).
+## On Kubernetes 1.29-1.32, Istio must be installed with native sidecars EXPLICITLY enabled:
+##
+##   istioctl install --set profile=default \\
+##     --set values.pilot.env.ENABLE_NATIVE_SIDECARS=true
+##
+## Istio's default profile does not turn native sidecars on - verified on Istio 1.27.0
+## with Kubernetes 1.31, where the stock install still injects istio-proxy as a regular
+## container and md-core never leaves Init.
+##
+## md-core waits for its database in a `check-db-ready` initContainer. With the
+## classic sidecar injection every initContainer runs to completion before any
+## regular container starts, and istio-proxy is a regular container - so that probe
+## would run with no mesh, be refused by the database's inbound sidecar under STRICT,
+## and the pod would sit in Init:0/1 forever. Native sidecar containers fix this by
+## starting the proxy first:
+##
+##   - Kubernetes: `SidecarContainers` is GA from 1.33; beta on 1.29-1.32.
+##   - Istio:      supported since 1.19, but never on by default - always install with
+##                 values.pilot.env.ENABLE_NATIVE_SIDECARS=true and verify that
+##                 istio-proxy lands in initContainers with restartPolicy: Always.
+##
+## On older clusters use mdcore-istio-ambient-values.yml instead, or upgrade the
+## cluster: there is no chart-side way to start md-core under STRICT without one.
+##
+## This chart does NOT install Istio. Install it first, then label the namespace:
+##
+##   kubectl label namespace <ns> istio-injection=enabled
+
+mesh:
+  enabled: true
+  provider: istio
+  mode: sidecar
+  mtls:
+    create: true                  # render the namespace-wide PeerAuthentication
+    mode: STRICT                  # reject any non-mesh traffic between workloads
+
+## Port protocols are derived automatically when mesh.enabled is true
+## (http for md-core, tcp for postgres-core). Override per port if needed:
+#
+# core_components:
+#   md-core:
+#     ports:
+#       - port: 8008
+#         appProtocol: http

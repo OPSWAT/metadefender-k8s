@@ -1,0 +1,31 @@
+## MD Core under an Istio service mesh in AMBIENT mode, with mTLS STRICT.
+## (East-west mTLS. For MD Core *behind* an Istio ingress Gateway, see
+##  mdcore-gateway-istio-values.yml - the two are independent and combine.)
+##
+##   helm install my_mdcore ./mdcore -f mdcore-istio-ambient-values.yml
+##
+## Ambient mode injects nothing into the pod - ztunnel captures traffic at the node -
+## so the `check-db-ready` initContainer is meshed like any other traffic and the
+## deadlock described in mdcore-istio-sidecar-values.yml does not occur. That makes
+## ambient the simpler option wherever native sidecars are not available - including
+## any Istio installed with its default profile, which does not enable them.
+##
+## Trade-offs:
+##   - L7 features (request routing, HTTP telemetry) need a waypoint proxy; L4 mTLS
+##     and TCP telemetry work without one.
+##   - ztunnel is a DaemonSet, so ambient is NOT available where DaemonSets are not
+##     permitted - notably AWS Fargate. Use sidecar mode there.
+##
+## This chart does NOT install Istio. Install the ambient profile first, then label
+## the namespace:
+##
+##   istioctl install --set profile=ambient
+##   kubectl label namespace <ns> istio.io/dataplane-mode=ambient
+
+mesh:
+  enabled: true
+  provider: istio
+  mode: ambient
+  mtls:
+    create: true
+    mode: STRICT

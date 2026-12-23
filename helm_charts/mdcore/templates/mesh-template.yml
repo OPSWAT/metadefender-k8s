@@ -1,0 +1,90 @@
+{{/*
+Service mesh objects for MD Core.
+
+Nothing here renders unless mesh.enabled is true, so a chart installed with
+stock values produces exactly the same output as before this file existed.
+These are Helm comments rather than YAML comments on purpose: a YAML comment
+would still be emitted for a disabled mesh and show up as an empty document.
+
+These are Istio CRDs. The chart does not install Istio - install it first,
+the same way the Gateway API recipes expect Gateway API CRDs to be present.
+*/}}
+{{- $mesh := default dict .Values.mesh }}
+{{- if $mesh.enabled }}
+{{- /*
+Version guard. Native sidecar injection needs BOTH halves: Kubernetes >= 1.33,
+where SidecarContainers is GA, and Istio >= 1.27, the first release whose injector turns
+native sidecars on by default (ENABLE_NATIVE_SIDECARS was opt-in up to 1.26). Miss either
+half and istio-proxy is injected as a regular container, so the check-db-ready
+initContainer runs with no mesh and deadlocks under STRICT mTLS.
+
+Only the Kubernetes half is checkable here - a chart cannot see the istiod version, and a
+.Capabilities.APIVersions probe would be wrong under `helm template` and ArgoCD, which
+render with no cluster. The Istio floor is therefore stated in the documentation and in
+this message, and mesh.nativeSidecars stays the acknowledgement for an older Istio
+installed with the flag set by hand. See "Supported versions" in mdcore-README.md.
+
+Ambient mode has no pod sidecar and is exempt from both halves.
+*/ -}}
+{{- if and (ne (lower (default "sidecar" $mesh.mode)) "ambient") (not $mesh.nativeSidecars) }}
+{{- if semverCompare "<1.33.0-0" $.Capabilities.KubeVersion.Version }}
+{{- fail (printf "mesh.enabled=true with mode=%s requires Kubernetes >= 1.33 AND Istio >= 1.27 - together they are what make istio-proxy a native sidecar that starts before initContainers. This cluster reports %s: there istio-proxy is injected as a regular container, so the check-db-ready initContainer deadlocks under STRICT mTLS. Either raise the cluster to 1.33+ (and Istio to 1.27+), set mesh.mode=ambient, or install Istio with ENABLE_NATIVE_SIDECARS=true and set mesh.nativeSidecars=true to confirm it. On Kubernetes 1.33+ with Istio 1.26 or older the same deadlock applies and the chart cannot detect it: set mesh.nativeSidecars=true only after confirming istio-proxy appears under initContainers with restartPolicy Always." (default "sidecar" $mesh.mode) $.Capabilities.KubeVersion.Version) }}
+{{- end }}
+{{- end }}
+{{- $mtls := default dict $mesh.mtls }}
+{{- if $mtls.create }}
+---
+# Namespace-wide peer authentication. With mode STRICT every meshed workload in
+# the release namespace must present a mesh identity.
+#
+# security.istio.io/v1 is served from Istio 1.22 onwards; 1.21 and older serve only
+# v1beta1. That is below the documented floor of 1.27, so v1 is safe here.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: {{ default "mdcore-mtls" $mtls.name | quote }}
+  labels:
+    product: mdcore
+spec:
+  mtls:
+    mode: {{ default "STRICT" $mtls.mode }}
+{{- end }}
+{{- if and $mesh.excludeDbFromMesh .Values.deploy_with_core_db }}
+---
+# Degraded mode, second half. mesh.excludeDbFromMesh takes md-core's outbound
+# database traffic out of the sidecar; on its own that traffic would then be
+# refused by the database's own inbound sidecar, because STRICT is enforced by
+# the receiver. This port-level exception is what lets the connection land.
+#
+# The cost: the database hop carries credentials and scan metadata in plaintext
+# on the pod network, no mesh telemetry covers it, and AuthorizationPolicy can
+# no longer gate the port. Prefer Kubernetes >= 1.33 with Istio >= 1.27, where native
+# sidecars are on by default and this is unnecessary; below that pairing, Istio installed
+# with ENABLE_NATIVE_SIDECARS=true does the same. See mdcore-README.md.
+#
+# This renders independently of mtls.create. The common case is a STRICT policy
+# that already exists at namespace or mesh scope, which the chart did not create:
+# without this workload policy the excludeOutboundPorts annotation would take
+# md-core's database traffic out of its own sidecar only for postgres-core's
+# sidecar to refuse it, and check-db-ready would hang.
+apiVersion: security.istio.io/v1
+kind: PeerAuthentication
+metadata:
+  name: {{ printf "%s-db-exception" (default "mdcore-mtls" $mtls.name) | quote }}
+  labels:
+    product: mdcore
+spec:
+  selector:
+    matchLabels:
+      app: {{ (index .Values.core_components "postgres-core").name | quote }}
+  mtls:
+    mode: {{ default "STRICT" $mtls.mode }}
+  portLevelMtls:
+    {{ include "mdcore.dbPort" $ }}:
+      mode: PERMISSIVE
+{{- end }}
+{{- range $mesh.extraObjects }}
+---
+{{ toYaml . }}
+{{- end }}
+{{- end }}

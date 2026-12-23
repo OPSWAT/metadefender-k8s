@@ -223,6 +223,44 @@ exposure:
           withUnderscoresAction: Allow
 
 
+### Service mesh. Everything here is OFF by default: with mesh.enabled
+### false and pod_annotations empty the chart renders exactly what it rendered before
+### this section existed. The chart does NOT install Istio or Linkerd - install the
+### mesh first, the same way the gateway recipes expect Gateway API CRDs to be present.
+###
+### Supported layout: Kubernetes >= 1.33 (SidecarContainers GA - native sidecars need no
+### Istio flag) with Istio >= 1.27.
+###
+### On Kubernetes 1.29-1.32 the flag IS required - no Istio version enables it by default.
+### The stock profile leaves it unset and injects istio-proxy as a regular container
+### (verified on Istio 1.27.0 with Kubernetes 1.31), so the check-db-ready initContainer
+### deadlocks under STRICT mTLS: the sidecar is not running yet. Below the floor, install
+### Istio with ENABLE_NATIVE_SIDECARS=true, use ambient mode, or raise the cluster.
+### See the "Service mesh" section of mdcore-README.md before enabling any of this.
+mesh:
+  enabled: false                  # master switch; false renders no mesh objects at all
+  provider: istio                 # istio | linkerd (informational; only Istio objects are rendered)
+  mode: sidecar                   # sidecar | ambient (informational; injection is driven by namespace labels)
+  nativeSidecars: false           # set true ONLY if Istio was installed with ENABLE_NATIVE_SIDECARS=true.
+                                  # Below Kubernetes 1.33 the chart refuses sidecar mode unless this is set.
+  mtls:
+    create: false                 # render a PeerAuthentication for the release namespace
+    name: mdcore-mtls             # name of the chart-created PeerAuthentication
+    mode: STRICT                  # STRICT | PERMISSIVE | DISABLE
+                                  # The database port follows MDCORE_DB_PORT - there is no mesh.dbPort
+                                  # to keep in sync. A Service port equal to it renders appProtocol: tcp;
+                                  # override a single port with its own appProtocol if ever needed.
+  podLabels: {}                   # labels added to every mdcore pod when the mesh is on,
+                                  # e.g. sidecar.istio.io/inject: "true"
+  extraObjects: []                # list of complete API objects (AuthorizationPolicy,
+                                  # DestinationRule, Telemetry, ...), each emitted as its own
+                                  # document; not a YAML string
+
+### Annotations added to every mdcore pod. Per-component overrides live under
+### core_components.<name>.pod_annotations and win over these. Empty renders no
+### annotations block at all.
+pod_annotations: {}
+
 ## Uncomment if you want to use a private repo (it must already be configured in the cluster as a secret)
 # imagePullSecrets:
 #   - name: regcred
@@ -274,8 +312,12 @@ env:                                                            # Set additional
   OCM_URL: ""                 # OCM server URL to enroll into
   OCM_REG_CODE: ""            # OCM registration code
   MDCORE_CERT_PASSPHRASE: ""
-  MDCORE_SSL_PROTOCOLS: ""
-  MDCORE_SSL_ADVANCED_CONFIGS: ""
+  # Both are passed to the container entrypoint, which applies them when it activates
+  # HTTPS. That code path fails non-fatally: a malformed value leaves the pod Ready
+  # with the setting NOT applied, so the chart validates them at render time.
+  MDCORE_SSL_PROTOCOLS: ""          # comma-separated, NOT space-separated: TLSv1.2,TLSv1.3
+                                    # (hybrid post-quantum key exchange needs TLSv1.3 present)
+  MDCORE_SSL_ADVANCED_CONFIGS: ""   # single line, no quotes/backslashes (goes into a jq filter)
   # Splunk log forwarding settings (configures MD Core's [splunk] ignition section)
   SPLUNK_SERVER: ""                   # Splunk forwarder address, format: <udp|tcp|tcps>://<ip>:<port> (leave empty to disable Splunk integration)
   SPLUNK_LOG_LEVEL: ""                # Splunk log verbosity: info, extinfo, debug, warning, error
@@ -350,7 +392,7 @@ core_components:
 
   md-core:
     name: md-core
-    image: opswat/metadefendercore-debian:5.24.2        # Overrides the default docker image for the MD Core service, this value can be changed if you want to set a different version of MD Core
+    image: opswat/metadefendercore-debian:5.25.0        # Overrides the default docker image for the MD Core service, this value can be changed if you want to set a different version of MD Core
     replicas: 1                                         # Sets the number of replicas if you want to have multiple MD Core instances
     env:
       - name: MD_USER
@@ -450,7 +492,7 @@ core_components:
         maxSurge: 0
     initContainers:
       - name: check-db-ready
-        image: opswat/metadefendercore-debian:5.24.2
+        image: opswat/metadefendercore-debian:5.25.0
         imagePullPolicy: IfNotPresent
         envFrom:
           - configMapRef:
