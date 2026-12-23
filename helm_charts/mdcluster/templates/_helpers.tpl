@@ -214,3 +214,88 @@ Usage: {{ include "mdcls.licenseKey" $ }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+backendTls entry -> env var prefix. Control Center reads controlCenterDb,
+datalake, warehouse, redis, rabbitmq; Identity reads identityDb. Workers get
+none: a pod-wide PGSSLMODE would break MD Core's local PostgreSQL.
+*/}}
+{{- define "mdcls.backendTlsPrefix" -}}
+{{- $m := dict "controlCenterDb" "CONTROL_CENTER_DB" "identityDb" "IDENTITY_DB" "datalake" "DATALAKE" "warehouse" "WAREHOUSE" "redis" "REDIS" "rabbitmq" "RABBITMQ" -}}
+{{- index $m . -}}
+{{- end -}}
+
+{{/*
+Fail the render when TLS is enabled for a backend the chart itself deploys
+without TLS (postgres/redis/rabbitmq .enabled=true).
+Usage: {{ include "mdcls.backendTlsValidate" $root }}
+*/}}
+{{- define "mdcls.backendTlsValidate" -}}
+{{- $bundled := dict "controlCenterDb" "postgres" "identityDb" "postgres" "datalake" "postgres" "warehouse" "postgres" "redis" "redis" "rabbitmq" "rabbitmq" -}}
+{{- $tls := .Values.backendTls | default dict -}}
+{{- range $entry, $component := $bundled -}}
+{{- $e := index $tls $entry | default dict -}}
+{{- if and $e.enabled (index $.Values $component).enabled -}}
+{{- fail (printf "backendTls.%s.enabled is true but %s.enabled is also true: the bundled %s does not serve TLS. Set %s.enabled=false and point env at your TLS-enabled server." $entry $component $component $component) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Env entries (<P>_SECURE/_SSL_VERIFY/_CA_CERT) for the enabled entries.
+Usage: {{ include "mdcls.backendTlsEnv" (dict "root" $root "entries" (list "datalake")) | nindent 12 }}
+*/}}
+{{- define "mdcls.backendTlsEnv" -}}
+{{- $tls := .root.Values.backendTls | default dict -}}
+{{- range $entry := .entries -}}
+{{- $e := index $tls $entry | default dict -}}
+{{- if $e.enabled -}}
+{{- $p := include "mdcls.backendTlsPrefix" $entry }}
+- name: {{ $p }}_SECURE
+  value: "true"
+- name: {{ $p }}_SSL_VERIFY
+  value: {{ ternary "false" "true" (eq (toString $e.verify) "false") | quote }}
+{{- /* Always emitted: an empty value overrides a _CA_CERT inherited from the shared env, so no Secret means the system trust store. */}}
+- name: {{ $p }}_CA_CERT
+  value: {{ ternary (printf "/run/secrets/backend-ca/%s/ca.crt" $entry) "" (not (empty ($e.caSecret | default dict).name)) | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+volumeMounts for the enabled entries that name a CA Secret.
+Usage: {{ include "mdcls.backendTlsMounts" (dict "root" $root "entries" (list "datalake")) | nindent 12 }}
+*/}}
+{{- define "mdcls.backendTlsMounts" -}}
+{{- $tls := .root.Values.backendTls | default dict -}}
+{{- range $entry := .entries -}}
+{{- $e := index $tls $entry | default dict -}}
+{{- if and $e.enabled ($e.caSecret | default dict).name }}
+- name: {{ printf "backend-ca-%s" (lower $entry) }}
+  mountPath: {{ printf "/run/secrets/backend-ca/%s/ca.crt" $entry | quote }}
+  subPath: ca.crt
+  readOnly: true
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Secret volumes matching mdcls.backendTlsMounts: the configured key is
+projected to ca.crt.
+Usage: {{ include "mdcls.backendTlsVolumes" (dict "root" $root "entries" (list "datalake")) | nindent 8 }}
+*/}}
+{{- define "mdcls.backendTlsVolumes" -}}
+{{- $tls := .root.Values.backendTls | default dict -}}
+{{- range $entry := .entries -}}
+{{- $e := index $tls $entry | default dict -}}
+{{- $ca := $e.caSecret | default dict -}}
+{{- if and $e.enabled $ca.name }}
+- name: {{ printf "backend-ca-%s" (lower $entry) }}
+  secret:
+    secretName: {{ $ca.name | quote }}
+    items:
+      - key: {{ $ca.key | default "ca.crt" | quote }}
+        path: ca.crt
+{{- end -}}
+{{- end -}}
+{{- end -}}

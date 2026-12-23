@@ -1,5 +1,5 @@
 DOCKER_REPO: 'opswat/metadefendercluster-debian'
-MDCLS_VERSION: 2.11.0
+MDCLS_VERSION: 2.12.0
 imagePullPolicy: IfNotPresent
 # imagePullSecrets:
 #   - name: regcred
@@ -80,6 +80,9 @@ control-center:
   service:
     type: NodePort
     # nodePort: 30001
+  # Logger setting applied on every Control Center start; empty leaves it to
+  # Settings > Logger. See "control-center.logger" in helm/README.md.
+  logger: {}
   # HTTPS (opt-in; off by default). secretName is an existing Secret of type
   # kubernetes.io/tls (data keys tls.crt/tls.key) that you create yourself
   # (the chart never generates or stores cert material) — e.g.
@@ -169,7 +172,7 @@ postgres:
 
 redis:
   enabled: true
-  image: redis:8
+  image: redis:8.12.2-alpine
   pullPolicy: IfNotPresent
   port: 6379
   resources: {}
@@ -181,6 +184,17 @@ rabbitmq:
   amqpPort: 5672
   managementPort: 15672
   resources: {}
+
+# TLS to external PostgreSQL/Redis/RabbitMQ, read by Control Center and Identity.
+# caSecret: Secret holding the CA PEM; empty name = system trust store.
+# Enabling an entry together with the bundled backend above fails the render.
+backendTls:
+  controlCenterDb: { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
+  identityDb:      { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
+  datalake:        { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
+  warehouse:       { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
+  redis:           { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
+  rabbitmq:        { enabled: false, verify: true, caSecret: { name: '', key: ca.crt } }
 
 
 # ---------------------------------------------------------------------------

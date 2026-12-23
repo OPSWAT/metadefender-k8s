@@ -9,6 +9,12 @@
 {{- $tls := $cfg.tls | default dict -}}
 {{- include "mdcls.tlsValidate" (dict "name" $name "tls" $tls) -}}
 {{- $tlsMounted := and $tls.enabled $tls.secretName -}}
+{{- include "mdcls.backendTlsValidate" $root -}}
+{{- $btArgs := dict "root" $root "entries" (list "controlCenterDb" "datalake" "warehouse" "redis" "rabbitmq") -}}
+{{- $btMounts := include "mdcls.backendTlsMounts" $btArgs -}}
+{{- $btEnv := include "mdcls.backendTlsEnv" $btArgs -}}
+{{- $btVolumes := include "mdcls.backendTlsVolumes" $btArgs -}}
+{{- $loggerConfig := include "mdcls.loggerConfig" $cfg.logger -}}
 {{- /*
 Build FILE_STORAGE_SERVICES = "<host>:<port>,..." for every file-storage
 replica. Each replica is a stable StatefulSet pod addressed as
@@ -92,7 +98,7 @@ spec:
           resources:
             {{- toYaml $cfg.resources | nindent 12 }}
           {{- end }}
-          {{- if or $readOnlyRootFs $tlsMounted }}
+          {{- if or $readOnlyRootFs $tlsMounted $btMounts }}
           volumeMounts:
             {{- if $readOnlyRootFs }}
             # Writable mount for a read-only root filesystem: all runtime writes
@@ -102,6 +108,9 @@ spec:
             {{- end }}
             {{- if $tlsMounted }}
             {{- include "mdcls.tlsVolumeMounts" (dict "mountBase" "/run/secrets/control-center") | nindent 12 }}
+            {{- end }}
+            {{- if $btMounts }}
+            {{- $btMounts | trim | nindent 12 }}
             {{- end }}
           {{- end }}
           envFrom:
@@ -123,7 +132,14 @@ spec:
             - name: CONTROL_CENTER_PRIVATE_KEY_PATH
               value: /run/secrets/control-center.key
             {{- end }}
-      {{- if or $readOnlyRootFs $tlsMounted }}
+            {{- if $btEnv }}
+            {{- $btEnv | trim | nindent 12 }}
+            {{- end }}
+            {{- if $loggerConfig }}
+            - name: LOGGER_CONFIG
+              value: {{ $loggerConfig | quote }}
+            {{- end }}
+      {{- if or $readOnlyRootFs $tlsMounted $btMounts }}
       volumes:
         {{- if $readOnlyRootFs }}
         - name: system
@@ -131,6 +147,9 @@ spec:
         {{- end }}
         {{- if $tlsMounted }}
         {{- include "mdcls.tlsVolumes" $tls | nindent 8 }}
+        {{- end }}
+        {{- if $btVolumes }}
+        {{- $btVolumes | trim | nindent 8 }}
         {{- end }}
       {{- end }}
       {{- if .Values.imagePullSecrets }}

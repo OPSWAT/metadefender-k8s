@@ -6,6 +6,10 @@
 {{- $readOnlyRootFs := $securityContext.readOnlyRootFilesystem -}}
 {{- $svc := $cfg.service | default dict -}}
 {{- $svcName := .Values.env.IDENTITY_HOST | default $name -}}
+{{- $btArgs := dict "root" $root "entries" (list "identityDb") -}}
+{{- $btMounts := include "mdcls.backendTlsMounts" $btArgs -}}
+{{- $btEnv := include "mdcls.backendTlsEnv" $btArgs -}}
+{{- $btVolumes := include "mdcls.backendTlsVolumes" $btArgs -}}
 {{- $probeDefaults := dict
     "startup"   (dict "periodSeconds" 5 "failureThreshold" 60)
     "liveness"  (dict "periodSeconds" 5 "timeoutSeconds" 10 "failureThreshold" 5)
@@ -49,21 +53,35 @@ spec:
           resources:
             {{- toYaml $cfg.resources | nindent 12 }}
           {{- end }}
-          {{- if $readOnlyRootFs }}
+          {{- if or $readOnlyRootFs $btMounts }}
           # Writable mount for a read-only root filesystem (see SYSTEM_DIR).
           volumeMounts:
+            {{- if $readOnlyRootFs }}
             - name: system
               mountPath: /app/system
+            {{- end }}
+            {{- if $btMounts }}
+            {{- $btMounts | trim | nindent 12 }}
+            {{- end }}
           {{- end }}
           envFrom:
             - configMapRef:
                 name: {{ include "config-map-name" $root }}
             - secretRef:
                 name: {{ include "secrets-map-name" $root }}
-      {{- if $readOnlyRootFs }}
+          {{- if $btEnv }}
+          env:
+            {{- $btEnv | trim | nindent 12 }}
+          {{- end }}
+      {{- if or $readOnlyRootFs $btMounts }}
       volumes:
+        {{- if $readOnlyRootFs }}
         - name: system
           emptyDir: {}
+        {{- end }}
+        {{- if $btVolumes }}
+        {{- $btVolumes | trim | nindent 8 }}
+        {{- end }}
       {{- end }}
       {{- if .Values.imagePullSecrets }}
       imagePullSecrets:
