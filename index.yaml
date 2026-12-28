@@ -1333,6 +1333,18 @@ entries:
     version: 2.3.2
   metadefender_storage_security:
   - apiVersion: v2
+    appVersion: 4.7.2
+    created: "2026-12-28T18:49:18.316647085Z"
+    description: This is a Helm chart for deploying MetaDefender Storage Security
+      (https://www.opswat.com/products/metadefender/storage-security) in a Kubernetes
+      cluster
+    digest: f3ccd3212540650cc7824711967245442bbecfe03eae0e7f1f225329a96addb3
+    name: metadefender_storage_security
+    type: application
+    urls:
+    - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_storage_security-4.7.2/metadefender_storage_security-4.7.2.tgz
+    version: 4.7.2
+  - apiVersion: v2
     appVersion: 4.7.1
     created: "2026-12-17T13:02:55.941895352Z"
     description: This is a Helm chart for deploying MetaDefender Storage Security
@@ -1679,4 +1691,4 @@ entries:
     urls:
     - https://github.com/OPSWAT/metadefender-k8s/releases/download/metadefender_storage_security-0.0.28/metadefender_storage_security-0.0.28.tgz
     version: 0.0.28
-generated: "2026-12-23T14:29:18.030408454Z"
+generated: "2026-12-28T18:49:18.317669035Z"
