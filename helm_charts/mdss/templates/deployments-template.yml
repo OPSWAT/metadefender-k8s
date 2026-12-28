@@ -1,5 +1,18 @@
 
 # Create a deployment for each component in MDSS
+{{- /*
+  Two pod templates carry a checksum, so that a helm upgrade which changes what they read only
+  at start rolls them, and only them: webclient (its nginx config, mounted with subPath, which
+  a running pod never sees change) and identityservice (the token signing settings). Without it
+  a values-only change of JWT_SIGNING_ALGORITHM, or of the header buffers ML-DSA tokens need,
+  took effect in neither. Every other value keeps the chart's rule: restart the pods yourself.
+*/}}
+{{- $nginxConfig := "" }}
+{{- range splitList "\n---" (include (print $.Template.BasePath "/config-template.yml") $) }}
+{{-   if contains "name: webclient-nginx-config" . }}{{ $nginxConfig = . }}{{ end }}
+{{- end }}
+{{- $commonEnv := index $.Values "mdss-common-environment" }}
+{{- $tokenSigning := printf "%v/%v" (get $commonEnv "JWT_SIGNING_ALGORITHM") (get $commonEnv "POST_QUANTUM_ENFORCED") }}
 {{ range $component_name, $component := .Values.mdss_components }}
 {{- /* apigateway publishes the ports declared in mdss-common-environment
      (APIGATEWAY_PORT / APIGATEWAY_PORT_SSL) so the Service, the containerPort
@@ -60,6 +73,13 @@ spec:
         {{- if $component.extra_labels }}
           {{- toYaml $component.extra_labels | nindent 8 }}
         {{- end }}
+      {{- if eq $component_name "webclient" }}
+      annotations:
+        checksum/nginx-config: {{ $nginxConfig | sha256sum | quote }}
+      {{- else if eq $component_name "identityservice" }}
+      annotations:
+        checksum/token-signing: {{ $tokenSigning | sha256sum | quote }}
+      {{- end }}
     spec:
       containers:
         - envFrom:

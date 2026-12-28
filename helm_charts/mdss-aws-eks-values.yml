@@ -4,15 +4,33 @@ deploy_with_mdss_db: true
 storage_provisioner: hostPath
 hostPathPrefix: mdss-storage-<APP_NAMESPACE>
 
-# # Set the service_type to LoadBalancer in order to create an AWS load balancer routing traffic directly to the web interface
+# An internet-facing Network Load Balancer (AWS Load Balancer Controller) that terminates TLS and forwards
+# plain HTTP to the web interface. Before installing:
+#   - replace the certificate ARN with an ACM certificate for your hostname, in the cluster's region;
+#   - point that hostname (DNS) at the load balancer once it is created.
+# The security policy is one of AWS's post-quantum ones: TLS 1.3 with hybrid ML-KEM key exchange
+# (X25519MLKEM768) for clients that support it, classical key exchange for the others. AWS does not
+# select a post-quantum policy by default.
 mdss_components:
   webclient:
-    service_type: LoadBalancer
-    sessionAffinity: ClientIP
     service_annotations:
       service.beta.kubernetes.io/aws-load-balancer-type: external
       service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
       service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing      # change to "internal" for no internet access to the load balancer
+      service.beta.kubernetes.io/aws-load-balancer-backend-protocol: tcp
+      service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
+      service.beta.kubernetes.io/aws-load-balancer-ssl-cert: arn:aws:acm:<region>:<account-id>:certificate/<certificate-id>
+      service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09
+    # The listener is 443 only; the webclient's nginx listens on 80 inside the pod.
+    serviceSpec:
+      type: LoadBalancer
+      sessionAffinity: ClientIP
+      ports:
+        - name: https
+          port: 443
+          targetPort: 80
+      selector:
+        app: webclient
 
 # Ingress setting for mdss
 mdss_ingress:

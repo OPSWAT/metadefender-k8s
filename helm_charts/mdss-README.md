@@ -70,6 +70,33 @@ Prerequisites: Kubernetes 1.26+, the Gateway API CRDs (standard channel, `v1`) a
 
 Mapping from `mdss_ingress`: `host` -> `hostnames`, `service`/`port` -> `backendRefs`, the `/` Prefix path -> a `/` `PathPrefix` match, `tls`/`secret` -> listener `certificateRefs`, `class` -> `gateway.className`. The `ingress.kubernetes.io/rewrite-target: /` annotation has no equivalent and is not needed, since the route forwards `/` unchanged. Controller-specific `ingress_annotations` have no portable equivalent: use `mdss_gateway.annotations`, `gateway.annotations` or `filters` for what your controller supports.
 
+### Post-quantum cryptography
+
+**Tokens.** MDSS signs its access and refresh tokens with ML-DSA-87, as the Linux and Windows installs do. `JWT_SIGNING_ALGORITHM` in `mdss-common-environment` takes `ML-DSA-87`, `ML-DSA-65`, `PS384` or `PS256`. Changing it, and upgrading from a chart that did not set it, replaces the signing key at the next start: users log in again, API keys keep working. `POST_QUANTUM_ENFORCED: "true"` refuses any classical fallback for tokens. A `helm upgrade` that changes either value restarts `identityservice`, and one that changes the webclient's nginx config restarts `webclient`; no other pod is restarted. Token signing and header sizes concern only those two: the gateway and the other services need no restart for them.
+
+**Header sizes.** An ML-DSA-87 token is about 8 KB and travels as several cookies. The webclient's nginx is sized for it (16 KB header buffers). A proxy in front of the webclient needs the same room, or login and token refresh fail with 400, 431 or 502:
+
+- **ingress-nginx**: the chart sets `nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"` and `proxy-busy-buffers-size: "32k"` on its Ingress (to override, set both in `mdss_ingress.ingress_annotations`: nginx refuses a busy size under the buffer size, and some controller versions default it to 8k). The request side is set in the controller's ConfigMap, which you own: `large-client-header-buffers: "4 16k"`.
+- **Other ingress controllers, Gateways and load balancers**: allow at least 16 KB per request header and for the response headers. Layer 4 load balancers (an AWS NLB, a `LoadBalancer` Service) and the OpenShift router's defaults need no change.
+
+**TLS key exchange.** MDSS serves HTTP inside the cluster; TLS ends at your ingress, load balancer or Route, so that component decides whether browsers get a hybrid post-quantum key exchange (X25519MLKEM768, TLS 1.3):
+
+| Edge | Setting |
+|---|---|
+| AWS EKS | [mdss-aws-eks-values.yml](mdss-aws-eks-values.yml): a Network Load Balancer with an ACM certificate and the security policy `ELBSecurityPolicy-TLS13-1-2-Res-PQ-2025-09`. AWS's post-quantum policies are opt-in, on NLB and ALB alike. |
+| Google GKE | A Google Cloud external Application Load Balancer (`mdss_ingress.class: gce`, or the Gateway API) with a certificate: Google's load balancers negotiate X25519MLKEM768 by default with clients that offer it. An SSL policy can turn it off (`postQuantumKeyExchange: DEFERRED`): leave that setting at its default. |
+| Azure AKS | Azure Front Door (Standard or Premium) in front of the cluster: its default key exchange policy (`Standard`) negotiates X25519MLKEM768 with TLS 1.3 clients; the `Enhanced` policy drops that group. Only the client to Front Door connection gets the hybrid exchange. Azure Application Gateway has no key exchange setting and no documented hybrid group: with it, or without Front Door, terminate TLS in the cluster behind an Azure Load Balancer (layer 4), as in the next row. |
+| ingress-nginx, or another in-cluster proxy | The proxy must be built with OpenSSL 3.5 or later, which offers X25519MLKEM768 by default with TLS 1.3. With ingress-nginx, keep TLS 1.3 in `ssl-protocols`, and if you set `ssl-ecdh-curve`, list the group first: `X25519MLKEM768:X25519:secp256r1:secp384r1`. |
+| OpenShift Route | The router ends TLS (`edge` or `reencrypt`): the cluster's TLS security profile must allow TLS 1.3, and the hybrid group is available when the router's OpenSSL provides it, which depends on the OpenShift version. Check with the command below. |
+
+To check an endpoint, use Chrome's DevTools (Privacy and security: the connection shows the key exchange group, `X25519MLKEM768` for Chrome), or an OpenSSL 3.5+ client offering only the hybrid groups:
+
+```console
+openssl s_client -connect mdss.example.com:443 -groups X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024 </dev/null 2>/dev/null | grep 'Negotiated TLS1.3 group'
+```
+
+The line names the group the endpoint chose, for example `Negotiated TLS1.3 group: X25519MLKEM768`. `<NULL>`, or no line, means the endpoint accepted none of the three hybrid groups. An endpoint can offer a hybrid group other than the one browsers use (Azure Front Door's `Enhanced` policy has `SecP256r1MLKEM768` only): to test for one group, offer it alone.
+
 ## Upgrading
 The helm upgrade command can be used to upgrade the mdss services using the latest helm chart:
 ```
@@ -85,6 +112,10 @@ Before performing any upgrade, review the following best practices:
 - **Removed storage provisioners**: a release that keeps the bundled PostgreSQL on `no-provisioner`, `minikube-hostpath` or `efs.csi.aws.com` needs the steps in [Releases that used no-provisioner, minikube-hostpath or efs.csi.aws.com](#releases-that-used-no-provisioner-minikube-hostpath-or-efscsiawscom) before `helm upgrade`.
 - **New image names from 4.7.0**: the MetaDefender Storage Security images are `opswat/mdss_*` and `opswat/mdp_*`, no longer `opswat/mdcloudservices_*`. If you pull from your own registry (`mdss_docker_repo`) or set `mdss_components.<name>.image` yourself, copy the new images there first. To list them: `helm template my_mdss <path_to_chart> -f my-values.yml | grep 'image:' | sort -u`.
 - **Components removed in 4.7.0**: `mongodb` and `mongomigrations` are no longer part of the chart. Remove them from `mdss_components` in your values before `helm upgrade`; otherwise the upgrade stops with an error that names them.
+- **New token signature from 4.7.2**: access and refresh tokens are signed with ML-DSA-87, and the tokens are larger. See [Post-quantum cryptography](#post-quantum-cryptography).
+  - Users log in again once after the upgrade. API keys keep working.
+  - If an ingress controller, HTTP proxy or HTTP load balancer is in front of the webclient, allow at least 16 KB for request and response headers before the upgrade. Otherwise login fails with 400, 431 or 502.
+- **EKS example changed in 4.7.2**: `mdss-aws-eks-values.yml` now ends TLS on the load balancer and listens on port 443 only. If you use it, set the ARN of your ACM certificate before `helm upgrade`, and open the web interface over `https://`.
 - **Auto onboarding**: the onboarding Job is meant for the first install. Set `auto_onboarding: false` before `helm upgrade`: Kubernetes cannot change an existing Job, so the upgrade fails while it is `true`. With `false`, Helm removes the finished Job and keeps the `onboarding-env` secret with the user's credentials.
 - **Blue-green deployment**: For production environments where rollback safety is critical, consider a blue-green upgrade strategy:
   1. Clone your existing PostgreSQL database to a separate instance (e.g. a snapshot-restored replica or a managed DB clone).

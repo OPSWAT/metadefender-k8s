@@ -34,7 +34,7 @@ data:
   MDSS_VERSION: {{ .Values.mdss_version | quote }}
   {{- end }}
   {{- if not (hasKey (index .Values "mdss-common-environment") "PRODUCT_VERSION") }}
-  # the version md-platform services report in telemetry; the same as MDSS_VERSION
+  # the version the mdp_* services report in telemetry; the same as MDSS_VERSION
   PRODUCT_VERSION: {{ .Values.mdss_version | quote }}
   {{- end }}
 
@@ -48,8 +48,7 @@ data:
     # MDSS web client nginx config (Kubernetes deployment).
     #
     # Mounted at /etc/nginx/conf.d/default.conf in the webclient pod. Serves the SPA
-    # and reverse-proxies the MDSS API gateway. Kept in sync with the docker-compose
-    # copy in md-storage-security (Utils/default.conf) -- fix both together.
+    # and reverse-proxies the MDSS API gateway.
     #
     # Caching. index.html and env-config.js are not content-hashed, so they are
     # served with "expires -1" (Cache-Control: no-cache) and revalidated on every
@@ -64,6 +63,17 @@ data:
     # nginx serves "/" from disk and answers 200 even when the API gateway is
     # unreachable, so a probe on "/" reported a healthy target for seven days
     # through a total API outage. /api/health goes through to the gateway.
+
+    # Header buffers for ML-DSA tokens.
+    # An ML-DSA-87 access token is about 8 KB and travels as chunked accessTokenC<n>
+    # cookies: the request's Cookie line passes nginx's 8 KB default (400), and the
+    # gateway's Set-Cookie answer passes the 4 KB proxy default (502). At http level,
+    # so both servers below get them. An ingress controller or proxy in front of the
+    # webclient needs the same room: see "Post-quantum cryptography" in mdss-README.md.
+    large_client_header_buffers 4 16k;
+    proxy_buffer_size 16k;
+    proxy_buffers 8 16k;
+    proxy_busy_buffers_size 32k;
 
     limit_req_zone $binary_remote_addr zone=api_limit:10m rate=200r/s;
     limit_req_zone $binary_remote_addr zone=api_limit_realtime:10m rate=10000r/s;
@@ -90,19 +100,19 @@ data:
 
       add_header Referrer-Policy "no-referrer" always;
       add_header X-Content-Type-Options "nosniff" always;
-      add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+      add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
       add_header X-Frame-Options "DENY" always;
       add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
       #return 301 https://$host$request_uri;
 
       # The tenant slug is written into Set-Cookie, so it must not carry ';', ',' or a line break
       location ~ ^/([^/\x3B,\r\n]+)/login/?$ {
-        add_header Set-Cookie "tenant_slug=$1; Path=/; SameSite=Strict; Max-Age=2592000" always;
+        add_header Set-Cookie "tenant_slug=$1; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000" always;
         # A location-level add_header cancels inheritance of all server-level
         # add_header directives, so the security headers must be repeated here.
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         try_files /index.html =404;
@@ -167,7 +177,7 @@ data:
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
@@ -185,12 +195,16 @@ data:
         }
 
         proxy_set_header Content-Length  $fixed_content_length;
+        # The TLS group and protocol this request negotiated, for the cryptography status. Set
+        # here, so nginx replaces a value the client sent, and drops it over plain HTTP.
+        proxy_set_header X-Mdss-Tls-Group    $ssl_curve;
+        proxy_set_header X-Mdss-Tls-Protocol $ssl_protocol;
 
         proxy_set_header Host            $host;  
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
@@ -226,18 +240,18 @@ data:
 
       add_header X-Content-Type-Options "nosniff" always;
       add_header Referrer-Policy "no-referrer" always;
-      add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+      add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
       add_header X-Frame-Options "DENY" always;
       add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
       # The tenant slug is written into Set-Cookie, so it must not carry ';', ',' or a line break
       location ~ ^/([^/\x3B,\r\n]+)/login/?$ {
-        add_header Set-Cookie "tenant_slug=$1; Path=/; SameSite=Strict; Max-Age=2592000" always;
+        add_header Set-Cookie "tenant_slug=$1; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=2592000" always;
         # A location-level add_header cancels inheritance of all server-level
         # add_header directives, so the security headers must be repeated here.
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
         try_files /index.html =404;
@@ -297,7 +311,7 @@ data:
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 
@@ -316,11 +330,15 @@ data:
         }
 
         proxy_set_header Content-Length  $fixed_content_length;
+        # The TLS group and protocol this request negotiated, for the cryptography status. Set
+        # here, so nginx replaces a value the client sent, and drops it over plain HTTP.
+        proxy_set_header X-Mdss-Tls-Group    $ssl_curve;
+        proxy_set_header X-Mdss-Tls-Protocol $ssl_protocol;
 
         limit_except GET POST PUT DELETE PATCH OPTIONS { deny  all; }
         add_header Referrer-Policy "no-referrer" always;
         add_header X-Content-Type-Options "nosniff" always;
-        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; frame-ancestors 'none';" always;
+        add_header Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; font-src 'self' data:; base-uri 'self'; form-action 'self'; frame-ancestors 'none';" always;
         add_header X-Frame-Options "DENY" always;
         add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
 

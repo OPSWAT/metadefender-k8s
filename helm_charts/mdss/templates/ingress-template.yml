@@ -7,6 +7,16 @@ metadata:
   annotations:
     kubernetes.io/ingress.class: {{ .Values.mdss_ingress.class }}
     ingress.kubernetes.io/rewrite-target: /
+    {{- /* ML-DSA tokens come back as chunked Set-Cookie headers that pass ingress-nginx's
+         4 KB proxy buffer (502 on login and refresh). The busy-buffers size goes with it:
+         some controller versions render an 8k default for it, which nginx refuses next to
+         a 16k proxy buffer. Both only when ingress_annotations sets neither, so a size
+         chosen there is never paired with one of ours. Other controllers ignore them. */}}
+    {{- $annotations := .Values.mdss_ingress.ingress_annotations | default dict }}
+    {{- if not (or (hasKey $annotations "nginx.ingress.kubernetes.io/proxy-buffer-size") (hasKey $annotations "nginx.ingress.kubernetes.io/proxy-busy-buffers-size")) }}
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
+    nginx.ingress.kubernetes.io/proxy-busy-buffers-size: "32k"
+    {{- end }}
     {{- if .Values.mdss_ingress.ingress_annotations }}
       {{- toYaml .Values.mdss_ingress.ingress_annotations | nindent 4 }}
     {{ end }}

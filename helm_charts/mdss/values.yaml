@@ -1,25 +1,41 @@
 # =============================================================================
 # Image versions (used as image tags for each component)
-# As of 4.4.0 the single BRANCH tag has been replaced by per-source versions:
-#   mdss_version           applies to images built from md-storage-security
-#   mdplatform_version     applies to images built from md-platform
-#   <integration>_version  applies to images built from md-integrations
+# As of 4.4.0 the single BRANCH tag has been replaced by these versions:
+#   mdss_version           applies to the mdss_* images, except mdss_web (web_version)
+#   mdplatform_version     applies to the mdp_* images
+#   <integration>_version  applies to the mdintegrations_* images
 # Each entry in mdss_components may override these via its own `tag:` field.
 # When `tag:` is not set on a component, mdss_version is used as the default.
 # =============================================================================
-mdss_version: "4.7.1"
-mdplatform_version: "2.10.1"
+mdss_version: "4.7.2"
+mdplatform_version: "2.10.2"
+
+# Per-service image tags. Leave empty to use mdss_version or mdplatform_version; set one only to run
+# another build of that image.
+api_version: ""
+pgmigrations_version: ""
+discovery_version: ""
+scanning_version: ""
+remediations_version: ""
+storages_version: ""
+workflowmanager_version: ""
+onboarding_version: ""
+licensing_version: ""
+notification_version: ""
+configuration_version: ""
+jobdispatcher_version: ""
+logging_version: ""
+identity_version: ""
 
 # Image tags for the two integrations that still ship a workload of their own.
 # Every other vendor is an in-process provider: the orchestrators compile the provider
 # assemblies in, and the scanning service loads them from the providers directory the
 # MDSS-flavoured scanning image bakes in. They have no image, no version and no workload.
-nfs_version: "2.5.1"
-smb_version: "2.5.1"
+nfs_version: "2.5.2"
+smb_version: "2.5.2"
 
-# Image tag of the web client (mdss_web, built and released by the mdss-frontend repo under its own
-# version line, so it is not mdss_version). Used by the webclient component below.
-web_version: "4.7.1"
+# Image tag of the web client (mdss_web), which has its own version. Used by the webclient component below.
+web_version: "4.7.2"
 
 # Generate secrets for MDSS database username, password, postgres user and password
 mdss_generate_secrets: true
@@ -108,6 +124,19 @@ mdss-common-environment:
   NFSSERVICE_PORT: "5004"
   NFSSERVICE_LISTENING_IP: "0.0.0.0"
   ALLOW_SSL_CONFIGURATION_FROM_UI: "False"
+
+  # Algorithm that signs the access and refresh tokens: ML-DSA-87, ML-DSA-65, PS384 or PS256.
+  # ML-DSA is post-quantum; an unknown value falls back to PS384. Changing it replaces the signing
+  # key at the next start: users log in again, API keys keep working. Every pod reads it from this
+  # ConfigMap, so all replicas use the same value. ML-DSA tokens are large (about 8 KB with
+  # ML-DSA-87): the webclient's nginx is sized for them, an ingress controller in front may need
+  # larger header buffers (see "Post-quantum cryptography" in mdss-README.md).
+  JWT_SIGNING_ALGORITHM: "ML-DSA-87"
+  # true = ML-DSA tokens only, no classical fallback: identityservice does not start without
+  # ML-DSA. On Linux and Windows the same switch also restricts the HTTPS endpoint MDSS serves;
+  # on Kubernetes MDSS serves HTTP and TLS ends at your ingress, load balancer or Route, so the
+  # key exchange is set there (see "Post-quantum cryptography" in mdss-README.md).
+  POST_QUANTUM_ENFORCED: "false"
 
   IDENTITY_SERVICE_URL: "http://identityservice"
   IDENTITY_SERVICE_PORT: "7001"
@@ -491,7 +520,7 @@ mdss-common-environment:
   # Hours between re-tests of every storage unit; every unit is also re-tested once when the Storages service
   # starts. Whole hours, 0 to 8760. 0 turns the re-test off, the start-time one included.
   STORAGE_RECHECK_INTERVAL_HOURS: "1"
-  # MDSS-15323: seconds between the Gateway lines listing the RabbitMQ queues with waiting messages; 0 = off.
+  # Seconds between the Gateway lines listing the RabbitMQ queues with waiting messages; 0 = off.
   RABBITMQ_QUEUE_DEPTH_LOG_INTERVAL_SECONDS: "300"
   # The services a guardrail pause/resume is broadcast to, by event-bus service id: Discovery (7), its real-time
   # module (10) and object hand-off module (11), and Scanning (1). A Discovery module left out keeps consuming on
@@ -503,6 +532,11 @@ mdss-common-environment:
   SMBSERVICE_DISCOVERY_UPLOAD_CHECK_WINDOW_MINUTES: "15"
   SMBSERVICE_DISCOVERY_UPLOAD_CHECK_TIMEOUT_SECONDS: "60"
   SMBSERVICE_DISCOVERY_UPLOAD_CHECK_MAX_WAITING: "16"
+
+  # Added with MetaDefender Storage Security 4.7.2.
+  RABBITMQ_DISCOVERY_COMPLETION_PREFETCH_COUNT: "10"
+  RABBITMQ_DISCOVERY_COMPLETION_CONSUMER_MULTIPLIER: "1"
+  POLLING_RTP_COOLDOWN_SECONDS: "10"
 
 # Set to true if the respective database engine should also be deployed
 deploy_with_mdss_db: true                 # Enable or disable the local in-cluster database, set to false when deploying with an external database service
@@ -597,6 +631,12 @@ mdss_ingress:
   spec_className: false                 # true -> for adding class as spec || false -> for adding class as annotation. false for GKE as it needs to be as annotation.
   tls: false                            # Flag for set up tls section in ingress
   secret: mdss-tls                      # SecretName of the tls secret created to be used for ingress
+  # Annotations added to the Ingress. The chart adds nginx.ingress.kubernetes.io/proxy-buffer-size: "16k" and
+  # proxy-busy-buffers-size: "32k" (room for the Set-Cookie headers of ML-DSA tokens; other controllers ignore
+  # them) unless one of the two is set here. Set both together: nginx refuses a busy size under the buffer size.
+  # ingress_annotations:
+  #   nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
+  #   nginx.ingress.kubernetes.io/proxy-busy-buffers-size: "32k"
 
 # Gateway API settings for mdss (optional alternative to mdss_ingress; both can be enabled side by side)
 # Requires the Gateway API CRDs (v1, Kubernetes 1.26+) and a Gateway controller in the cluster.
@@ -722,6 +762,7 @@ mdss_components:
         maxUnavailable: 1
     custom_repo: true
     image: mdss_pgmigrations
+    tag: "{{ .Values.pgmigrations_version | default .Values.mdss_version }}"
     ports:
       - port: 27777
     resources:
@@ -804,7 +845,7 @@ mdss_components:
     name: licensingservice
     custom_repo: true
     image: mdp_licensing
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.licensing_version | default .Values.mdplatform_version }}"
     ports:
       - port: 5000
     extra_labels:
@@ -834,6 +875,7 @@ mdss_components:
         - folder_discovery_queue_Low
     custom_repo: true
     image: mdss_discovery
+    tag: "{{ .Values.discovery_version | default .Values.mdss_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -857,12 +899,13 @@ mdss_components:
         - object_scan_instance_result_queue_Medium
         - object_scan_instance_result_queue_Low
     custom_repo: true
-    # The MDSS FLAVOUR of the platform scanning image: md-platform's generic mdp_scanning
+    # The MDSS FLAVOUR of the platform scanning image: the generic mdp_scanning
     # ships /app/providers empty on purpose, so a chart deployed against it fails every
     # download with "No in-process storage provider is registered for protocol '<x>'".
     # mdss_scanning is the same image with the provider assemblies layered in, tagged with
     # mdss_version.
     image: mdss_scanning
+    tag: "{{ .Values.scanning_version | default .Values.mdss_version }}"
     env:
       # A restarted replica holds scans until Discovery's next scan limit (sent every 15 s), for up to 180 s
       - name: SCANNING_ADMISSION_STARTUP_HOLD_SECONDS
@@ -879,7 +922,7 @@ mdss_components:
     name: notificationservice
     custom_repo: true
     image: mdp_notification
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.notification_version | default .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -895,7 +938,7 @@ mdss_components:
     name: configurationservice
     custom_repo: true
     image: mdp_configuration
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.configuration_version | default .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -908,7 +951,7 @@ mdss_components:
     name: jobdispatcher
     custom_repo: true
     image: mdp_job-dispatcher
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.jobdispatcher_version | default .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -921,7 +964,7 @@ mdss_components:
     name: loggingservice
     custom_repo: true
     image: "mdp_logging"
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.logging_version | default .Values.mdplatform_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -943,6 +986,7 @@ mdss_components:
         - object_not_scanned_queue_Low
     custom_repo: true
     image: mdss_remediations
+    tag: "{{ .Values.remediations_version | default .Values.mdss_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -955,6 +999,7 @@ mdss_components:
     name: storagesservice
     custom_repo: true
     image: mdss_storages
+    tag: "{{ .Values.storages_version | default .Values.mdss_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -967,6 +1012,7 @@ mdss_components:
     name: workflowmanagerservice
     custom_repo: true
     image: mdss_workflowmanager
+    tag: "{{ .Values.workflowmanager_version | default .Values.mdss_version }}"
     extra_labels:
       aws-type: fargate
     resources:
@@ -979,6 +1025,7 @@ mdss_components:
     name: apigateway
     custom_repo: true
     image: mdss_api
+    tag: "{{ .Values.api_version | default .Values.mdss_version }}"
     env:
       # Derived from APIGATEWAY_PORT so Kestrel, the Service and the webclient
       # gate can never disagree about the port. Leaving this as a bare
@@ -1064,7 +1111,7 @@ mdss_components:
     name: identityservice
     custom_repo: true
     image: mdp_identityservice
-    tag: "{{ .Values.mdplatform_version }}"
+    tag: "{{ .Values.identity_version | default .Values.mdplatform_version }}"
     ports:
       - port: 7001
     extra_labels:
